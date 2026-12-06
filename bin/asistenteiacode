@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# asistenteiacode - CLI independiente para servir LLMs locales solo para programar.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "$ROOT_DIR/lib/common.sh"
+# shellcheck source=../lib/tabby.sh
+source "$ROOT_DIR/lib/tabby.sh"
+# shellcheck source=../lib/litert.sh
+source "$ROOT_DIR/lib/litert.sh"
+# shellcheck source=../lib/opencode.sh
+source "$ROOT_DIR/lib/opencode.sh"
+
+usage() {
+    cat <<'EOF'
+asistenteiacode — Servidor LLM local OpenAI-compatible solo para programar (IDEs / OpenCode)
+
+Uso:
+  asistenteiacode start [preset|modelo] [opciones]
+  asistenteiacode stop
+  asistenteiacode restart [preset|modelo] [opciones]
+  asistenteiacode status
+  asistenteiacode logs [-f]
+  asistenteiacode models
+  asistenteiacode effort [off|low|high|xhigh]
+  asistenteiacode opencode [sync|run|mini|tui|status|remove] [args...]
+  asistenteiacode pull <repo_hf> [rama_bpw]
+  asistenteiacode upgrade-exllama
+  asistenteiacode ide [opencode|aider|continue|cline|curl]
+
+Opciones de start/restart:
+  --port N             Puerto HTTP (defecto: 5050)
+  --host IP            Host de escucha (defecto: 127.0.0.1)
+  --ctx N              Ventana de contexto / max_seq_len
+  --cache Q4|Q8|Q6     Modo de caché KV en TabbyAPI
+  --effort LVL         Nivel de razonamiento: off | low | high | xhigh
+  --thinking on|off    Atajo: off -> effort=off, on -> effort=DEFAULT_EFFORT (o low)
+  --cpu-moe-split N    Expertos MoE por capa enviados a CPU/RAM (solo TabbyAPI)
+  --backend gpu|cpu    Backend para modelos LiteRT (.litertlm)
+  --opencode           Sincroniza ~/.config/opencode/opencode.json al arrancar
+  --fg                 Ejecuta en primer plano (logs directos en terminal)
+  --stop-asistente     Detiene AsistenteIA si está ocupando la GPU/puerto
+EOF
+}
+
+cmd_models() {
+    load_active_state
+    echo "Presets curados para programar (puerto por defecto: $PORT, effort: $DEFAULT_EFFORT):"
+    echo
+    local key meta be mref ctx cache vis tfmt split threads batch res lbe desc mark est
+    for key in $PRESET_KEYS; do
+        meta="$(preset_meta "$key")"
+        IFS='|' read -r be mref ctx cache vis tfmt split threads batch res lbe desc <<<"$meta"
+        est="no descargado"
+        if [ "$be" = "tabby" ]; then
+            model_present_tabby "$mref" && est="listo"
+        else
+            model_present_litert "$mref" && est="listo"
+        fi
+        mark=" "
+        [ "$ACTIVE_MODEL" = "$mref" ] && mark="*"
+        printf "  %s %-13s %-7s %-42s [%s] — %s\n" "$mark" "$key" "($be)" "$mref" "$est" "$desc"
+    done
+
+    echo
+    echo "Modelos locales detectados en TabbyAPI ($TABBY_DIR/models):"
+    local found=0 m
+    while IFS= read -r m; do
+        [ -n "$m" ] || continue
+        found=1
+        printf "    • %s\n" "$m"
+    done < <(list_tabby_models)
+    [ "$found" = "0" ] && echo "    (ninguno)"
+
+    echo
+    echo "Modelos locales detectados en LiteRT ($LITERT_MODELS_DIR):"
+    found=0
+    while IFS= read -r m; do
+        [ -n "$m" ] || continue
+        found=1
+        printf "    • %s\n" "$m"
+    done < <(list_litert_models)
+    [ "$found" = "0" ] && echo "    (ninguno)"
+    return 0
+}
+
+cmd_start() {
+    local target="$DEFAULT_MODEL"
+    if [ "$#" -gt 0 ] && [ "${1#--}" = "$1" ]; then
+        target="$1"
+        shift
+    fi
+
+    local spec
+    if ! spec="$(resolve_model_spec "$target")"; then
+        err "Modelo o preset desconocido / no descargado: '$target'"
+        err "Consulta disponibles con: asistenteiacode models"
+        return 1
+    fi
+
+    local be mref ctx cache vis tfmt split threads batch res lbe desc pkey
+    IFS='|' read -r be mref ctx cache vis tfmt split threads batch res lbe desc pkey <<<"$spec"
+
+    local host="$HOST" port="$PORT" effort="$DEFAULT_EFFORT" fg=0 sync_oc=0 stop_asist=0
+    local litert_be="${lbe:-gpu}"
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --port)           port="${2:-}"; shift 2 ;;
+            --port=*)         port="${1#*=}"; shift ;;
+            --host)           host="${2:-}"; shift 2 ;;
+            --host=*)         host="${1#*=}"; shift ;;
+            --ctx)            ctx="${2:-}"; shift 2 ;;
+            --ctx=*)          ctx="${1#*=}"; shift ;;
+            --cache)          cache="${2:-}"; shift 2 ;;
+            --cache=*)        cache="${1#*=}"; shift ;;
+            --effort)         effort="${2:-}"; shift 2 ;;
+            --effort=*)       effort="${1#*=}"; shift ;;
+            --thinking)
+                case "${2:-}" in
+                    off|false|0) effort="off" ;;
+                    on|true|1)   [ "$effort" = "off" ] && effort="low" ;;
+                    *) err "Valor inválido para --thinking: '${2:-}'"; return 1 ;;
+                esac
+                shift 2 ;;
+            --thinking=*)
+                case "${1#*=}" in
+                    off|false|0) effort="off" ;;
+                    on|true|1)   [ "$effort" = "off" ] && effort="low" ;;
+                    *) err "Valor inválido para --thinking: '${1#*=}'"; return 1 ;;
+                esac
+                shift ;;
+            --cpu-moe-split)  split="${2:-0}"; shift 2 ;;
+            --cpu-moe-split=*) split="${1#*=}"; shift ;;
+            --backend)        litert_be="${2:-gpu}"; shift 2 ;;
+            --backend=*)      litert_be="${1#*=}"; shift ;;
+            --opencode)       sync_oc=1; shift ;;
+            --fg)             fg=1; shift ;;
+            --stop-asistente) stop_asist=1; shift ;;
+            -h|--help)        usage; return 0 ;;
+            *) err "Opción desconocida: $1"; return 1 ;;
+        esac
+    done
+
+    if ! validate_effort "$effort"; then
+        err "Nivel de effort inválido: '$effort'. Valores válidos: off | low | high | xhigh"
+        return 1
+    fi
+    case "$ctx" in ''|*[!0-9]*) err "Contexto inválido: '$ctx'"; return 1 ;; esac
+
+    # Parar instancia previa de asistenteiacode si estaba arriba.
+    if server_pid >/dev/null 2>&1; then
+        log "Deteniendo servidor previo de asistenteiacode..."
+        stop_server
+    fi
+
+    # Comprobar si AsistenteIA está usando GPU/puerto.
+    if asistenteia_running_on_gpu; then
+        if [ "$stop_asist" = "1" ]; then
+            log "Deteniendo AsistenteIA para liberar GPU..."
+            stop_asistenteia
+        elif [ "$be" = "tabby" ] || [ "$litert_be" = "gpu" ]; then
+            warn "AsistenteIA parece estar activo en la GPU (8 GiB VRAM)."
+            warn "Si falla por memoria insuficiente, páralo con 'asistenteia stop' o usa '--stop-asistente'."
+        fi
+    fi
+
+    if port_in_use "$host" "$port"; then
+        err "El puerto ${host}:${port} ya está en uso."
+        return 1
+    fi
+
+    local tools_ok="true"
+    case "$mref" in *DeepSeek-R1*|*R1-Distill*) tools_ok="false" ;; esac
+
+    save_active_state "$be" "$mref" "$pkey" "$host" "$port" "$ctx" "$effort" "$tools_ok" "$cache" "$split" "$litert_be"
+
+    if [ "$be" = "tabby" ]; then
+        start_tabby "$mref" "$host" "$port" "$ctx" "$cache" "$vis" \
+            "$tfmt" "$effort" "$split" "$threads" "$batch" "$res" "$fg" || return 1
+    else
+        start_litert "$mref" "$host" "$port" "$ctx" "$litert_be" "$fg" || return 1
+    fi
+
+    opencode_auto_sync_if_configured "$sync_oc"
+}
+
+cmd_effort() {
+    local new_effort="${1:-}"
+    if [ -z "$new_effort" ] || [ "$new_effort" = "status" ]; then
+        load_active_state
+        echo "Effort por defecto (.env): $DEFAULT_EFFORT"
+        [ -n "$ACTIVE_MODEL" ] && echo "Effort última sesión:      $ACTIVE_EFFORT ($ACTIVE_MODEL)"
+        echo "Valores válidos:           off | low | high | xhigh"
+        return 0
+    fi
+    if ! validate_effort "$new_effort"; then
+        err "Valor inválido: '$new_effort'. Usa: off | low | high | xhigh"
+        return 1
+    fi
+
+    cfg_set DEFAULT_EFFORT "$new_effort"
+    DEFAULT_EFFORT="$new_effort"
+    ok "DEFAULT_EFFORT actualizado a '$new_effort' en $ENV_FILE"
+
+    if server_pid >/dev/null 2>&1; then
+        load_active_state
+        if [ "$ACTIVE_BACKEND" = "tabby" ] && [ -n "$ACTIVE_MODEL" ]; then
+            local target="${ACTIVE_PRESET:-$ACTIVE_MODEL}"
+            log "Reiniciando TabbyAPI para aplicar effort=$new_effort..."
+            cmd_start "$target" --port "$ACTIVE_PORT" --ctx "$ACTIVE_CTX" --cache "$ACTIVE_CACHE" --effort "$new_effort" --cpu-moe-split "$ACTIVE_CPU_MOE_SPLIT"
+        else
+            warn "El backend activo ($ACTIVE_BACKEND) no usa reasoning_effort; se aplicará al iniciar un modelo Qwen3/Qwen4."
+        fi
+    fi
+}
+
+cmd_status() {
+    load_active_state
+    local pid=""
+    pid="$(server_pid 2>/dev/null || true)"
+    echo "Endpoint:       http://${ACTIVE_HOST:-$HOST}:${ACTIVE_PORT:-$PORT}/v1"
+    if [ -n "$pid" ] && server_up "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}"; then
+        echo "Estado:         ACTIVO (PID $pid)"
+    elif [ -n "$pid" ]; then
+        echo "Estado:         CARGANDO / SIN RESPUESTA HTTP (PID $pid)"
+    else
+        echo "Estado:         detenido"
+    fi
+    echo "Modelo activo:  ${ACTIVE_MODEL:-ninguno} ${ACTIVE_PRESET:+(preset: $ACTIVE_PRESET)}"
+    echo "Motor:          ${ACTIVE_BACKEND:-ninguno}"
+    echo "Contexto:       $([ "${ACTIVE_CTX:-0}" -gt 0 ] && echo "$ACTIVE_CTX" || echo 'nativo')"
+    echo "Effort:         ${ACTIVE_EFFORT:-$DEFAULT_EFFORT}"
+    if tabby_installed; then
+        echo "ExLlamaV3:      $(exllamav3_version 2>/dev/null || echo 'n/d')"
+    fi
+    echo
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null \
+            | awk '{print "GPU:            " $0}'
+    fi
+    free -h | awk '/^Mem:/{print "RAM:            usada " $3 " / total " $2 " (disponible " $7 ")"}'
+}
+
+cmd_ide() {
+    local tool="${1:-all}"
+    load_active_state
+    local host="${ACTIVE_HOST:-$HOST}" port="${ACTIVE_PORT:-$PORT}"
+    local model="${ACTIVE_MODEL:-Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8}"
+    local url="http://${host}:${port}/v1"
+
+    case "$tool" in
+        opencode)
+            echo "# Configuración automática recomendada:"
+            echo "  asistenteiacode opencode sync --all"
+            echo "  opencode mini -m asistenteiacode/$model"
+            ;;
+        aider)
+            echo "aider --openai-api-base $url --openai-api-key asistenteiacode-local --model openai/$model" ;;
+        continue|cline)
+            cat <<JSON
+{
+  "provider": "openai",
+  "apiBase": "$url",
+  "apiKey": "asistenteiacode-local",
+  "model": "$model"
+}
+JSON
+            ;;
+        curl)
+            cat <<SH
+curl $url/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"$model","messages":[{"role":"user","content":"Escribe un test pytest rápido"}],"stream":false}'
+SH
+            ;;
+        all|*)
+            echo "Base URL (OpenAI): $url"
+            echo "API Key:           asistenteiacode-local (o cualquiera)"
+            echo "Model ID:          $model"
+            echo
+            echo "OpenCode (1 comando): asistenteiacode opencode sync --all"
+            echo "Aider:                aider --openai-api-base $url --openai-api-key x --model openai/$model"
+            echo "Prueba curl:          asistenteiacode ide curl"
+            ;;
+    esac
+}
+
+main() {
+    local cmd="${1:-help}"
+    shift || true
+    case "$cmd" in
+        start)           cmd_start "$@" ;;
+        stop)            stop_server; ok "Servidor detenido." ;;
+        restart)         stop_server; cmd_start "$@" ;;
+        status)          cmd_status ;;
+        logs)
+            if [ "${1:-}" = "-f" ]; then
+                tail -f "$LOG_FILE"
+            else
+                tail -n "${1:-60}" "$LOG_FILE" 2>/dev/null || echo "(sin log en $LOG_FILE)"
+            fi ;;
+        models|list)     cmd_models ;;
+        effort)          cmd_effort "$@" ;;
+        pull)            tabby_pull "$@" ;;
+        upgrade-exllama) tabby_upgrade_exllama ;;
+        ide)             cmd_ide "$@" ;;
+        opencode)
+            local sub="${1:-sync}"
+            [ "$#" -gt 0 ] && shift
+            case "$sub" in
+                sync)   opencode_sync "$@" ;;
+                status) opencode_status ;;
+                remove) opencode_remove ;;
+                run)    opencode_launch run "$@" ;;
+                mini)   opencode_launch mini "$@" ;;
+                tui)    opencode_launch tui "$@" ;;
+                *)      err "Subcomando opencode desconocido: $sub (usa: sync|run|mini|tui|status|remove)"; return 1 ;;
+            esac ;;
+        -h|--help|help)  usage ;;
+        *)               err "Comando desconocido: $cmd"; usage; return 1 ;;
+    esac
+}
+
+main "$@"
