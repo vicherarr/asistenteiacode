@@ -167,6 +167,47 @@ def test_opencode_sync_preserves_existing_providers_and_removes_cleanly(tmp_path
     assert "tabbyapi" in after["providers"]
 
 
+def test_stop_and_stop_all_cleanup_isolated(tmp_path):
+    env = _isolated_env(tmp_path)
+    env["ASISTENTEIACODE_SKIP_SYSTEMD"] = "1"
+
+    # Simula un proceso servidor con grupo propio (setsid) y un hijo vivo.
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"],
+        start_new_session=True,
+    )
+    Path(env["ASISTENTEIACODE_PID_FILE"]).write_text(f"{proc.pid}\n{proc.pid}\n", encoding="utf-8")
+
+    # Simula stop-assistant.sh y un binario ollama falso en PATH.
+    asist_scripts = Path(env["ASISTENTEIACODE_ASISTENTEIA_DIR"]) / "scripts"
+    asist_scripts.mkdir(parents=True, exist_ok=True)
+    marker_asist = tmp_path / "asist_stopped"
+    stop_sh = asist_scripts / "stop-assistant.sh"
+    stop_sh.write_text(f"#!/bin/sh\ntouch '{marker_asist}'\n", encoding="utf-8")
+    os.chmod(stop_sh, 0o755)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    marker_ollama = tmp_path / "ollama_stopped"
+    fake_ollama = fake_bin / "ollama"
+    fake_ollama.write_text(
+        f"#!/bin/sh\n"
+        f"if [ \"$1\" = ps ]; then printf 'NAME ID\\nqwen36:latest abc\\n'; fi\n"
+        f"if [ \"$1\" = stop ]; then printf '%s\\n' \"$2\" >> '{marker_ollama}'; fi\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_ollama, 0o755)
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+
+    cli = str(ROOT / "bin" / "asistenteiacode")
+    res = subprocess.run([cli, "stop-all"], env=env, capture_output=True, text=True, check=True)
+    assert "Todo detenido" in res.stdout
+    proc.wait(timeout=5)
+    assert not Path(env["ASISTENTEIACODE_PID_FILE"]).exists()
+    assert marker_asist.exists()
+    assert marker_ollama.read_text(encoding="utf-8").strip() == "qwen36:latest"
+
+
 class _FakeConversation:
     def __init__(self, messages, tools, response, chunks):
         self.messages = messages

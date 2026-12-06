@@ -232,37 +232,104 @@ asistenteia_running_on_gpu() {
     return 1
 }
 
+_kill_pid_graceful() {
+    local pid="$1" pgid="${2:-}"
+    if [ -n "$pgid" ]; then
+        kill -TERM -- "-$pgid" 2>/dev/null || true
+    elif [ -n "$pid" ]; then
+        kill -TERM "$pid" 2>/dev/null || true
+    fi
+    for _ in $(seq 1 20); do
+        [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && break
+        sleep 0.25
+    done
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        [ -n "$pgid" ] && kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    fi
+}
+
+_kill_pattern() {
+    local pattern="$1" p pids=()
+    while IFS= read -r p; do
+        [ -n "$p" ] && [ "$p" != "$$" ] || continue
+        pids+=("$p")
+        kill -TERM "$p" 2>/dev/null || true
+    done < <(pgrep -f "$pattern" 2>/dev/null || true)
+    [ "${#pids[@]}" -eq 0 ] && return 0
+    for _ in $(seq 1 12); do
+        local alive=0
+        for p in "${pids[@]}"; do
+            kill -0 "$p" 2>/dev/null && { alive=1; break; }
+        done
+        [ "$alive" -eq 0 ] && return 0
+        sleep 0.25
+    done
+    for p in "${pids[@]}"; do
+        kill -KILL "$p" 2>/dev/null || true
+    done
+}
+
 stop_asistenteia() {
     if [ -x "$ASISTENTEIA_DIR/scripts/stop-assistant.sh" ]; then
         "$ASISTENTEIA_DIR/scripts/stop-assistant.sh" >/dev/null 2>&1 || true
     fi
-    systemctl --user stop asistenteia.service asistenteia-tabby.service 2>/dev/null || true
-    sleep 2
+    if [ "${ASISTENTEIACODE_SKIP_SYSTEMD:-0}" != "1" ]; then
+        systemctl --user stop asistenteia.service asistenteia-tabby.service 2>/dev/null || true
+    fi
+    sleep 1
 }
 
 stop_server() {
-    local pid="" pgid="" p
+    local pid="" pgid=""
     if [ -f "$PID_FILE" ]; then
         pid="$(sed -n '1p' "$PID_FILE" 2>/dev/null | tr -d '[:space:]')"
         pgid="$(sed -n '2p' "$PID_FILE" 2>/dev/null | tr -d '[:space:]')"
-        if [ -n "$pgid" ]; then
-            kill -TERM -- "-$pgid" 2>/dev/null || true
-        elif [ -n "$pid" ]; then
-            kill -TERM "$pid" 2>/dev/null || true
-        fi
-        for _ in $(seq 1 20); do
-            [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && break
-            sleep 0.25
-        done
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            [ -n "$pgid" ] && kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
-        fi
+        _kill_pid_graceful "$pid" "$pgid"
         rm -f "$PID_FILE"
     fi
-    while IFS= read -r p; do
-        [ -n "$p" ] || continue
-        kill -TERM "$p" 2>/dev/null || true
-    done < <(pgrep -f "$STATE_DIR/tabby-coding\.yml|$PROJECT_DIR/server/litert_openai_server\.py" 2>/dev/null || true)
+    _kill_pattern "$STATE_DIR/tabby-coding\.yml|$PROJECT_DIR/server/litert_openai_server\.py"
+    if ! pgrep -f "$TABBY_DIR/main\.py" >/dev/null 2>&1; then
+        _kill_pattern "$TABBY_DIR/venv/bin/python.*multiprocessing\.(spawn|resource_tracker)"
+    fi
+}
+
+stop_all() {
+    local include_opencode=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --opencode) include_opencode=1 ;;
+            *) warn "Opción ignorada en stop-all: $1" ;;
+        esac
+        shift
+    done
+
+    log "Deteniendo servidor de asistenteiacode..."
+    stop_server
+
+    log "Deteniendo AsistenteIA y procesos residuales de TabbyAPI/LiteRT..."
+    stop_asistenteia
+    _kill_pattern "$TABBY_DIR/main\.py|$TABBY_DIR/venv/bin/python.*multiprocessing\.(spawn|resource_tracker)|$ASISTENTEIA_DIR/.*(src\.main|stt_worker)"
+
+    if command -v ollama >/dev/null 2>&1; then
+        local m
+        while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            log "Descargando modelo de Ollama: $m"
+            ollama stop "$m" >/dev/null 2>&1 || true
+        done < <(ollama ps 2>/dev/null | awk 'NR>1 && $1!="" {print $1}')
+    fi
+
+    if [ "$include_opencode" = "1" ]; then
+        log "Cerrando sesiones de opencode..."
+        _kill_pattern "/\.opencode/bin/opencode"
+    fi
+
+    ok "Todo detenido y memoria liberada."
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader 2>/dev/null \
+            | awk '{print "GPU:  " $0}'
+    fi
+    free -h | awk '/^Mem:/{print "RAM:  usada " $3 " / total " $2 " (disponible " $7 ")"}'
 }
 
 save_active_state() {

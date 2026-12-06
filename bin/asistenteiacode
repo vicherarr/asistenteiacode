@@ -21,7 +21,8 @@ asistenteiacode — Servidor LLM local OpenAI-compatible solo para programar (ID
 
 Uso:
   asistenteiacode start [preset|modelo] [opciones]
-  asistenteiacode stop
+  asistenteiacode stop [--all]
+  asistenteiacode stop-all [--opencode]
   asistenteiacode restart [preset|modelo] [opciones]
   asistenteiacode status
   asistenteiacode logs [-f]
@@ -295,7 +296,14 @@ main() {
     shift || true
     case "$cmd" in
         start)           cmd_start "$@" ;;
-        stop)            stop_server; ok "Servidor detenido." ;;
+        stop)
+            if [ "${1:-}" = "--all" ] || [ "${1:-}" = "-a" ]; then
+                shift
+                stop_all "$@"
+            else
+                stop_server; ok "Servidor detenido."
+            fi ;;
+        stop-all)        stop_all "$@" ;;
         restart)         stop_server; cmd_start "$@" ;;
         status)          cmd_status ;;
         logs)

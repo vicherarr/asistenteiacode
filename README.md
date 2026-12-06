@@ -40,7 +40,8 @@ asistenteiacode effort high
 # Estado (endpoint, modelo, VRAM y RAM), logs y parada
 asistenteiacode status
 asistenteiacode logs -f
-asistenteiacode stop
+asistenteiacode stop            # para solo asistenteiacode
+asistenteiacode stop-all        # para todo (asistenteiacode + AsistenteIA + Ollama)
 ```
 
 ### Conectar OpenCode en un comando
