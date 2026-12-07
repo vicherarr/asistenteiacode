@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Atajo directo para levantar OpenCode con Strata (Qwen4-35B-A3B Compact optimizado).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+exec "$SCRIPT_DIR/asistenteiacode" strata "$@"

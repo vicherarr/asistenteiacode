@@ -1,11 +1,14 @@
-"""Tests unitarios para asistenteiacode (CLI, YAML de TabbyAPI, OpenCode V2 y servidor LiteRT)."""
+"""Tests unitarios para asistenteiacode (CLI, TabbyAPI, llama.cpp, Strata, OpenCode V2, bench y LiteRT)."""
 
 from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -27,6 +30,29 @@ def _make_fake_tabby_model(tabby_dir: Path, name: str, with_ngram: bool = False)
         (mdir / "ngram_embedding.safetensors").write_bytes(b"stub")
 
 
+def _write_fake_gguf(path: Path, arch: str, blocks: int = 0, experts: int = 0, tensor_names: list[str] | None = None) -> None:
+    """Escribe un archivo GGUF v3 mínimo con metadatos de arquitectura y nombres de tensores."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tensor_names = tensor_names or []
+
+    def p_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    kvs: list[tuple[str, int, bytes]] = [("general.architecture", 8, p_str(arch))]
+    if blocks > 0:
+        kvs.append((f"{arch}.block_count", 4, struct.pack("<I", blocks)))
+    if experts > 0:
+        kvs.append((f"{arch}.expert_count", 4, struct.pack("<I", experts)))
+
+    chunks = [struct.pack("<4sIQQ", b"GGUF", 3, len(tensor_names), len(kvs))]
+    for k, vt, raw in kvs:
+        chunks.append(p_str(k) + struct.pack("<I", vt) + raw)
+    for tname in tensor_names:
+        chunks.append(p_str(tname) + struct.pack("<IQIIQ", 1, 1, 0, 0, 0)[0:4] + struct.pack("<Q", 1) + struct.pack("<IQ", 0, 0))
+    path.write_bytes(b"".join(chunks))
+
+
 def _isolated_env(tmp_path: Path) -> dict[str, str]:
     tabby_dir = tmp_path / "tabbyAPI"
     (tabby_dir / "venv" / "bin").mkdir(parents=True, exist_ok=True)
@@ -41,13 +67,60 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
     litert_dir.mkdir(parents=True, exist_ok=True)
     (litert_dir / "gemma-4-E4B-it.litertlm").write_bytes(b"stub-litert")
 
+    llama_models = tmp_path / "gguf_models"
+    extra_gguf = tmp_path / "extra_gguf"
+    _write_fake_gguf(
+        extra_gguf / "Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf",
+        arch="qwen35moe",
+        blocks=40,
+        experts=256,
+        tensor_names=["blk.0.ffn_gate_exps.weight"],
+    )
+    _write_fake_gguf(
+        llama_models / "Qwen3.5-9B-UD-Q4_K_XL.gguf",
+        arch="qwen35",
+        blocks=32,
+        experts=0,
+        tensor_names=["blk.0.attn_q.weight"],
+    )
+    _write_fake_gguf(
+        llama_models / "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+        arch="qwen4_moe",
+        blocks=40,
+        experts=256,
+        tensor_names=["per_layer_token_embd.weight", "blk.40.nextn.hc_head_down.weight"],
+    )
+    (llama_models / "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf").write_bytes(b"GGUF-shard2")
+
+    fake_bin = tmp_path / "fake_engines"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    fake_llama = fake_bin / "llama-server"
+    fake_llama.write_text("#!/bin/sh\necho 'version: b13043'\n", encoding="utf-8")
+    os.chmod(fake_llama, 0o755)
+
+    strata_marker = tmp_path / "strata_calls.log"
+    fake_strata = fake_bin / "strata"
+    fake_strata.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{strata_marker}'\necho 'strata 0.2.28'\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_strata, 0o755)
+
+    strata_data = tmp_path / "strata_data"
+    (strata_data / "models").mkdir(parents=True, exist_ok=True)
+
     env_file = tmp_path / ".env"
     env_file.write_text(
         f"HOST=127.0.0.1\nPORT=5050\nDEFAULT_MODEL=qwen4\nDEFAULT_EFFORT=low\n"
         f"ASISTENTEIA_DIR={tmp_path / 'asist'}\n"
         f"TABBY_DIR={tabby_dir}\n"
         f"LITERT_PYTHON={sys.executable}\n"
-        f"LITERT_MODELS_DIR={litert_dir}\n",
+        f"LITERT_MODELS_DIR={litert_dir}\n"
+        f"LLAMA_SERVER_BIN={fake_llama}\n"
+        f"LLAMA_MODELS_DIR={llama_models}\n"
+        f"EXTRA_GGUF_DIRS={extra_gguf}\n"
+        f"STRATA_BIN={fake_strata}\n"
+        f"STRATA_DATA_DIR={strata_data}\n",
         encoding="utf-8",
     )
 
@@ -62,6 +135,13 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
         "ASISTENTEIACODE_TABBY_DIR": str(tabby_dir),
         "ASISTENTEIACODE_LITERT_PYTHON": sys.executable,
         "ASISTENTEIACODE_LITERT_MODELS_DIR": str(litert_dir),
+        "ASISTENTEIACODE_LLAMA_DIR": str(tmp_path / "llama_dir"),
+        "ASISTENTEIACODE_LLAMA_SERVER_BIN": str(fake_llama),
+        "ASISTENTEIACODE_LLAMA_MODELS_DIR": str(llama_models),
+        "ASISTENTEIACODE_EXTRA_GGUF_DIRS": str(extra_gguf),
+        "ASISTENTEIACODE_STRATA_BIN": str(fake_strata),
+        "ASISTENTEIACODE_STRATA_DATA_DIR": str(strata_data),
+        "STRATA_CALLS_LOG": str(strata_marker),
     })
     return env
 
@@ -88,6 +168,10 @@ def test_write_tabby_config_qwen4_hybrid_and_efforts(tmp_path):
     assert "cpu_moe_pinned_arena: false" in yml
     assert "tool_format: qwen3_coder" in yml
     assert "reasoning_effort: low" in yml
+    assert "reasoning_budget_tokens: 1024" in yml
+    assert "recurrent_checkpoint_interval_pp: 2048" in yml
+    assert "sysmem_recurrent_cache: 1024" in yml
+    assert "sysmem_kv_cache: 512" in yml
     assert "enable_thinking" not in yml
 
 
@@ -103,7 +187,206 @@ def test_write_tabby_config_qwen35_effort_off(tmp_path):
     yml = (state_dir / "tabby-coding.yml").read_text(encoding="utf-8")
     assert "enable_thinking: false" in yml
     assert "tool_format: qwen3_5" in yml
+    assert "reasoning_budget_tokens" not in yml
+    assert "sysmem_kv_cache: 512" in yml
     assert "cpu_moe_split_experts" not in yml
+
+
+def test_llama_build_args_and_gguf_discovery(tmp_path):
+    env = _isolated_env(tmp_path)
+    llama_models = env["ASISTENTEIACODE_LLAMA_MODELS_DIR"]
+    extra_gguf = env["ASISTENTEIACODE_EXTRA_GGUF_DIRS"]
+
+    # 1) Descubrimiento excluye shards secundarios (-00002-of-00002.gguf).
+    list_res = subprocess.run(
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; list_llama_models'],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    discovered = list_res.stdout.splitlines()
+    assert any("Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf" in p for p in discovered)
+    assert any("Qwen3.5-9B-UD-Q4_K_XL.gguf" in p for p in discovered)
+    assert any("Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf" in p for p in discovered)
+    assert not any("00002-of-00002" in p for p in discovered)
+
+    # 2) Qwen3.6 MoE híbrido a 32K q8_0 con --n-cpu-moe 24 y threads=8/16.
+    q36_path = f"{extra_gguf}/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"
+    res_q36 = subprocess.run(
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; source "{ROOT}/lib/llama.sh"; llama_build_args "{q36_path}" "Qwen3.6" "127.0.0.1" "5050" "32768" "q8_0" "low" "24" "8" "2048" "auto"'],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    args_q36 = res_q36.stdout.splitlines()
+    assert "--n-cpu-moe" in args_q36 and args_q36[args_q36.index("--n-cpu-moe") + 1] == "24"
+    assert "-c" in args_q36 and args_q36[args_q36.index("-c") + 1] == "32768"
+    assert "-ctk" in args_q36 and args_q36[args_q36.index("-ctk") + 1] == "q8_0"
+    assert "--threads" in args_q36 and args_q36[args_q36.index("--threads") + 1] == "8"
+    assert "--threads-batch" in args_q36 and args_q36[args_q36.index("--threads-batch") + 1] == "16"
+    assert "--jinja" in args_q36
+    assert "--reasoning-effort" in args_q36 and args_q36[args_q36.index("--reasoning-effort") + 1] == "low"
+    assert "per_layer_token_embd=CPU" not in args_q36
+
+    # 3) Qwen4 GGUF activa mmap + lazy-mode + PLE offload + MTP draft cuando está presente.
+    q4_path = f"{llama_models}/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf"
+    res_q4 = subprocess.run(
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; source "{ROOT}/lib/llama.sh"; llama_build_args "{q4_path}" "Qwen4" "127.0.0.1" "5050" "32768" "q8_0" "off" "24" "8" "2048" "auto"'],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    args_q4 = res_q4.stdout.splitlines()
+    assert "--lazy-mode" in args_q4 and args_q4[args_q4.index("--lazy-mode") + 1] == "on"
+    assert "-ot" in args_q4 and args_q4[args_q4.index("-ot") + 1] == "per_layer_token_embd=CPU"
+    assert "--spec-type" in args_q4 and args_q4[args_q4.index("--spec-type") + 1] == "draft-mtp"
+    assert "--reasoning" in args_q4 and args_q4[args_q4.index("--reasoning") + 1] == "off"
+
+    # 4) Modelo denso 100% GPU (64K q8_0) nunca añade --n-cpu-moe.
+    q35_path = f"{llama_models}/Qwen3.5-9B-UD-Q4_K_XL.gguf"
+    res_q35 = subprocess.run(
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; source "{ROOT}/lib/llama.sh"; llama_build_args "{q35_path}" "Qwen3.5" "127.0.0.1" "5050" "65536" "q8_0" "high" "24" "8" "2048" "auto"'],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    args_q35 = res_q35.stdout.splitlines()
+    assert "--n-cpu-moe" not in args_q35
+    assert args_q35[args_q35.index("-c") + 1] == "65536"
+
+
+def test_strata_build_launch_args_and_stop(tmp_path):
+    env = _isolated_env(tmp_path)
+    res_q4 = subprocess.run(
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; source "{ROOT}/lib/strata.sh"; strata_build_launch_args "qwen4-35b-a3b:Compact" "127.0.0.1" "5050" "65536" "int8" "low"'],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    args_q4 = res_q4.stdout.splitlines()
+    assert args_q4[0] == "launch"
+    assert "--family" in args_q4 and args_q4[args_q4.index("--family") + 1] == "qwen4-35b-a3b"
+    assert "--model" in args_q4 and args_q4[args_q4.index("--model") + 1] == "Compact"
+    assert "--context" in args_q4 and args_q4[args_q4.index("--context") + 1] == "65536"
+    assert "--kv" in args_q4 and args_q4[args_q4.index("--kv") + 1] == "int8"
+    assert "--ple" in args_q4 and args_q4[args_q4.index("--ple") + 1] == "q4"
+    assert "--mtp" in args_q4 and args_q4[args_q4.index("--mtp") + 1] == "off"
+    assert "--effort" in args_q4 and args_q4[args_q4.index("--effort") + 1] == "low"
+    assert "--port" in args_q4 and args_q4[args_q4.index("--port") + 1] == "5050"
+    assert "STRATA_RAM_KEEP_GIB=4.0" in args_q4
+    assert "STRATA_PIN_BY_NEED=1" in args_q4
+    assert "vram-reserve=128" in args_q4
+    assert "chunk=512" in args_q4
+    assert "--no-tui" in args_q4 and "--yes" in args_q4 and "--restart" in args_q4
+
+    res_ovr = subprocess.run(
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; source "{ROOT}/lib/strata.sh"; strata_build_launch_args "qwen4-35b-a3b:Compact" "127.0.0.1" "5050" "65536" "int8" "low" "on" "3.5" "256" "512"'],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    args_ovr = res_ovr.stdout.splitlines()
+    assert args_ovr[args_ovr.index("--mtp") + 1] == "on"
+    assert "STRATA_RAM_KEEP_GIB=3.5" in args_ovr
+    assert "vram-reserve=256" in args_ovr
+    assert "chunk=512" in args_ovr
+
+    # Parada de servidor cuando el backend activo es Strata invoca `strata launch --stop`.
+    state_dir = Path(env["ASISTENTEIACODE_STATE_DIR"])
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "active.env").write_text("ACTIVE_BACKEND=strata\nACTIVE_PORT=5050\n", encoding="utf-8")
+    subprocess.run(
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; source "{ROOT}/lib/strata.sh"; stop_server'],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    calls = Path(env["STRATA_CALLS_LOG"]).read_text(encoding="utf-8")
+    assert "launch --stop" in calls
+
+
+def test_strata_serve_profile_and_live_effort(tmp_path):
+    env = _isolated_env(tmp_path)
+    strata_data = Path(env["ASISTENTEIACODE_STRATA_DATA_DIR"])
+    model_dir = strata_data / "models" / "qwen4-35b-a3b"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    fake_model = model_dir / "Qwen4-35B-A3B-Compact.strata"
+    fake_model.write_bytes(b"STRATA")
+
+    launch_dir = tmp_path / "strata_launch"
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    (launch_dir / "compact-64k.json").write_text(json.dumps({
+        "exe": "component:strata-q4-lite/strata-q4-lite",
+        "args": ["--model", str(fake_model), "--max-ctx", "65536", "--kv", "int8", "--vram-reserve", "128", "--chunk", "256"],
+        "cwd": str(tmp_path),
+        "model_name": "qwen4-35b-a3b-compact",
+        "drafting": "off",
+        "effort": "low",
+        "thinking": "on",
+    }), encoding="utf-8")
+
+    env_p = dict(env)
+    env_p["ASISTENTEIACODE_STRATA_LAUNCH_DIR"] = str(launch_dir)
+    out_prof = subprocess.run(
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; source "{ROOT}/lib/strata.sh"; _strata_prepare_serve_profile "qwen4-35b-a3b:Compact" "127.0.0.1" "5050" "65536" "int8" "low" "off" "4.0" "128" "512"'],
+        env=env_p, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    prof = json.loads(Path(out_prof).read_text(encoding="utf-8"))
+    assert prof["reasoning_loop_recovery"] == "recover"
+    assert prof["effort_position"] == "end"
+    assert prof["reasoning_budget_tokens"] == 1024
+    assert prof["args"][prof["args"].index("--chunk") + 1] == "512"
+    assert prof["open_browser"] is False
+
+    # En effort=off no debe inyectar reasoning_budget_tokens=0 (que en Strata es ilimitado).
+    subprocess.run(
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; source "{ROOT}/lib/strata.sh"; _strata_prepare_serve_profile "qwen4-35b-a3b:Compact" "127.0.0.1" "5050" "65536" "int8" "off" "off" "4.0" "128" "512"'],
+        env=env_p, capture_output=True, text=True, check=True,
+    )
+    prof_off = json.loads(Path(out_prof).read_text(encoding="utf-8"))
+    assert prof_off["effort"] == "off"
+    assert prof_off["thinking"] == "off"
+    assert "reasoning_budget_tokens" not in prof_off
+
+    # `asistenteiacode effort high` sobre Strata activo aplica POST /settings en vivo sin reiniciar.
+    posted = []
+
+    class _MockSettingsHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = json.dumps({"object": "list", "data": [{"id": "qwen4-35b-a3b-compact"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+        def do_POST(self):
+            if self.path == "/settings":
+                ln = int(self.headers.get("Content-Length", "0"))
+                posted.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+                body = json.dumps({"shared": True, "defaults": posted[-1].get("defaults", {})}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockSettingsHandler)
+    port = srv.server_port
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        state_dir = Path(env_p["ASISTENTEIACODE_STATE_DIR"])
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "active.env").write_text(
+            "ACTIVE_BACKEND=strata\nACTIVE_MODEL=qwen4-35b-a3b:Compact\nACTIVE_PRESET=strata-qwen4\n"
+            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=65536\nACTIVE_EFFORT=low\n"
+            "ACTIVE_TOOLS=true\nACTIVE_CACHE=int8\nACTIVE_CPU_MOE_SPLIT=0\nACTIVE_LITERT_BACKEND=gpu\n"
+            "ACTIVE_SERVED_MODEL=qwen4-35b-a3b-compact\nACTIVE_MTP=off\n",
+            encoding="utf-8",
+        )
+        r_eff = subprocess.run([str(ROOT / "bin" / "asistenteiacode"), "effort", "high"], env=env_p, capture_output=True, text=True, check=True)
+        assert "en vivo en Strata" in r_eff.stdout
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert posted == [{"defaults": {"reasoning_effort": "high", "reasoning_budget_tokens": 2048}}]
+    assert not Path(env_p["STRATA_CALLS_LOG"]).exists()
 
 
 def test_cli_models_effort_and_ide(tmp_path):
@@ -112,6 +395,8 @@ def test_cli_models_effort_and_ide(tmp_path):
 
     r_models = subprocess.run([cli, "models"], env=env, capture_output=True, text=True, check=True)
     assert "qwen4" in r_models.stdout
+    assert "strata-qwen4" in r_models.stdout
+    assert "llama-qwen3.6" in r_models.stdout
     assert "[listo]" in r_models.stdout
 
     r_eff = subprocess.run([cli, "effort", "high"], env=env, capture_output=True, text=True, check=True)
@@ -153,10 +438,38 @@ def test_opencode_sync_preserves_existing_providers_and_removes_cleanly(tmp_path
     assert data["providers"]["tabbyapi"]["settings"]["baseURL"] == "http://127.0.0.1:5000/v1"
     ac = data["providers"]["asistenteiacode"]
     assert ac["settings"]["baseURL"] == "http://127.0.0.1:5050/v1"
+    assert ac["settings"]["timeout"] == 600000
     assert ac["package"] == "@opencode/ai/providers/openai-compatible"
+    assert data["agent"]["title"] == {"disable": True}
+    assert data["agent"]["summary"] == {"disable": True}
+    assert data["compaction"] == {"auto": True, "background": False}
     assert "Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" in ac["models"]
     assert "Qwen3.5-9B-exl3-3.00bpw" in ac["models"]
     assert "gemma-4-E4B-it.litertlm" in ac["models"]
+    assert "Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf" in ac["models"]
+
+    q36 = ac["models"]["Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"]
+    assert q36["limit"] == {"context": 32768, "input": 28672, "output": 4096}
+    assert q36["capabilities"]["reasoning"]["supported"] is True
+    assert q36["compatibility"]["reasoningField"] == "reasoning_content"
+    assert [v["id"] for v in q36["variants"]] == ["off", "low", "high", "xhigh"]
+    q36_v = {v["id"]: v for v in q36["variants"]}
+    assert q36_v["off"]["body"] == {"reasoning_effort": "none"}
+    assert "reasoning_budget_tokens" not in q36_v["off"]["body"]
+    assert q36_v["low"]["body"] == {"reasoning_effort": "low", "reasoning_budget_tokens": 1024}
+    assert q36_v["high"]["body"] == {"reasoning_effort": "high", "reasoning_budget_tokens": 2048}
+    # Con output=4096 se reserva >=1024 tokens para la respuesta final (xhigh capped a 3072).
+    assert q36_v["xhigh"]["body"] == {"reasoning_effort": "xhigh", "reasoning_budget_tokens": 3072}
+
+    q4 = ac["models"]["Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8"]
+    q4_v = {v["id"]: v for v in q4["variants"]}
+    assert q4_v["off"]["body"] == {"reasoning_effort": "off"}
+    assert "reasoning_budget_tokens" not in q4_v["off"]["body"]
+
+    q35 = ac["models"]["Qwen3.5-9B-exl3-3.00bpw"]
+    q35_v = {v["id"]: v for v in q35["variants"]}
+    assert q35_v["off"]["body"] == {"enable_thinking": False, "chat_template_kwargs": {"enable_thinking": False}}
+    assert q35_v["xhigh"]["body"]["reasoning_budget_tokens"] == 3072
 
     r_st = subprocess.run([cli, "opencode", "status"], env=env, capture_output=True, text=True, check=True)
     assert "CONFIGURADO" in r_st.stdout
@@ -206,6 +519,97 @@ def test_stop_and_stop_all_cleanup_isolated(tmp_path):
     assert not Path(env["ASISTENTEIACODE_PID_FILE"]).exists()
     assert marker_asist.exists()
     assert marker_ollama.read_text(encoding="utf-8").strip() == "qwen36:latest"
+
+
+def test_bench_coding_against_mock_openai_server():
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/v1/model":
+                body = json.dumps({"id": "mock-qwen4"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/v1/models":
+                # /v1/models lista varios modelos (como TabbyAPI); /v1/model debe tener prioridad.
+                body = json.dumps({"object": "list", "data": [{"id": "Alpha-unrelated"}, {"id": "mock-qwen4"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+
+            msgs = req.get("messages", [])
+            if req.get("tools"):
+                has_tool_result = any(m.get("role") == "tool" for m in msgs)
+                if has_tool_result:
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"reasoning_content": "verificado K9X4-STRATA-LLAMA-731"}, "finish_reason": None}]},
+                        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_2", "type": "function", "function": {"name": "edit_file", "arguments": "{\"path\":\"src/auth_patch.py\",\"token\":\"K9X4-STRATA-LLAMA-731\"}"}}]}, "finish_reason": None}]},
+                        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "timings": {"prompt_n": 18, "prompt_per_second": 1500.0, "predicted_n": 24, "predicted_per_second": 64.0}, "usage": {"prompt_tokens": 1200, "completion_tokens": 24, "prompt_tokens_details": {"cached_tokens": 1152}, "completion_tokens_details": {"reasoning_tokens": 8}}},
+                    ]
+                else:
+                    tpath = "src/auth.py" if any("auth.py" in str(m.get("content", "")) for m in msgs) else "src/auth_patch.py"
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": tpath})}}]}, "finish_reason": None}]},
+                        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "timings": {"prompt_n": 1180, "prompt_per_second": 950.0, "predicted_n": 12, "predicted_per_second": 62.0}, "usage": {"prompt_tokens": 1180, "completion_tokens": 12}},
+                    ]
+            else:
+                text = "K9X4-STRATA-LLAMA-731" if any("TOKEN_VERIFICACION" in str(m.get("content", "")) for m in msgs) else "def quicksort(arr): return arr"
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "timings": {"prompt_n": 1200, "prompt_per_second": 950.0, "predicted_n": 32, "predicted_per_second": 74.5}},
+                ]
+
+            for c in chunks:
+                self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "bench_coding.py"), "--base-url", f"http://127.0.0.1:{port}/v1", "--recall-tokens", "1000", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        out = json.loads(res.stdout)
+        assert out["model"] == "mock-qwen4"
+        assert out["decode_tps"] == 74.5
+        assert out["prefill_tps"] == 950.0
+        assert out["recall_ok"] is True
+        assert out["tool_ok"] is True
+
+        res_ag = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "bench_coding.py"), "--base-url", f"http://127.0.0.1:{port}/v1", "--agentic", "--recall-tokens", "1000", "--effort", "low", "--reasoning-budget", "1024", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        ag = json.loads(res_ag.stdout)
+        assert ag["mode"] == "agentic"
+        assert ag["model"] == "mock-qwen4"
+        assert ag["kv_hit_pct"] == 96.0
+        assert ag["recall_ok"] is True
+        assert ag["tool_ok"] is True
+        assert ag["truncated"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 class _FakeConversation:
@@ -306,3 +710,266 @@ def test_litert_openai_server_endpoints_and_tools():
         assert r_stream.status_code == 200
         assert "def ok(): " in r_stream.text
         assert "data: [DONE]" in r_stream.text
+
+
+def test_opencode_strata_shortcut_and_wrapper(tmp_path):
+    env = _isolated_env(tmp_path)
+    cli = str(ROOT / "bin" / "asistenteiacode")
+    wrapper = str(ROOT / "bin" / "opencode-strata")
+
+    r_dry = subprocess.run([cli, "strata", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    out = r_dry.stdout.strip()
+    assert "preset=strata-qwen4" in out
+    assert "ctx=65536" in out
+    assert "cache=int8" in out
+    assert "mtp=off" in out
+    assert "ram_keep=4.0" in out
+    assert "vram_reserve=128" in out
+    assert "chunk=512" in out
+    assert "mode=mini" in out
+    assert "model=asistenteiacode/qwen4-35b-a3b-compact" in out
+
+    # Aunque .env tenga valores antiguos, opencode-strata fuerza los óptimos.
+    env_stale = dict(env)
+    Path(env_stale["ASISTENTEIACODE_ENV_FILE"]).write_text(
+        "HOST=127.0.0.1\nPORT=5050\nDEFAULT_MODEL=qwen4\nDEFAULT_EFFORT=low\n"
+        "STRATA_MTP_MODE=on\nSTRATA_RAM_KEEP_GIB=4.5\n",
+        encoding="utf-8",
+    )
+    r_wrap = subprocess.run(
+        [wrapper, "--dry-run", "--tui", "--effort", "high", "-c"],
+        env=env_stale, capture_output=True, text=True, check=True,
+    )
+    out_w = r_wrap.stdout.strip()
+    assert "mtp=off" in out_w
+    assert "ram_keep=4.0" in out_w
+    assert "vram_reserve=128" in out_w
+    assert "chunk=512" in out_w
+    assert "budget=2048" in out_w
+    assert "effort=high" in out_w
+    assert "mode=tui" in out_w
+
+    # Con servidor Strata ya activo con la config ganadora, lanza opencode sin reiniciar y respeta flags `-c`.
+    oc_bin_dir = tmp_path / "oc_bin"
+    oc_bin_dir.mkdir(parents=True, exist_ok=True)
+    oc_log = tmp_path / "oc_calls.log"
+    fake_oc = oc_bin_dir / "opencode"
+    fake_oc.write_text(
+        f'#!/usr/bin/env bash\necho "$*" >> "{oc_log}"\n',
+        encoding="utf-8",
+    )
+    fake_oc.chmod(0o755)
+
+    class _MockStrataHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = json.dumps({"object": "list", "data": [{"id": "qwen4-35b-a3b-compact"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockStrataHandler)
+    port = srv.server_port
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        env_live = dict(env)
+        env_live["PATH"] = f"{oc_bin_dir}:{env_live['PATH']}"
+        Path(env_live["ASISTENTEIACODE_ENV_FILE"]).write_text(
+            f"HOST=127.0.0.1\nPORT={port}\nDEFAULT_MODEL=qwen4\nDEFAULT_EFFORT=low\n"
+            + "\n".join(line for line in Path(env["ASISTENTEIACODE_ENV_FILE"]).read_text(encoding="utf-8").splitlines() if not line.startswith(("HOST=", "PORT=")))
+            + "\n",
+            encoding="utf-8",
+        )
+        state_dir = Path(env_live["ASISTENTEIACODE_STATE_DIR"])
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "active.env").write_text(
+            "ACTIVE_BACKEND=strata\nACTIVE_MODEL=qwen4-35b-a3b:Compact\nACTIVE_PRESET=strata-qwen4\n"
+            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=65536\nACTIVE_EFFORT=low\n"
+            "ACTIVE_TOOLS=true\nACTIVE_CACHE=int8\nACTIVE_CPU_MOE_SPLIT=0\nACTIVE_LITERT_BACKEND=gpu\n"
+            "ACTIVE_SERVED_MODEL=qwen4-35b-a3b-compact\nACTIVE_MTP=off\n",
+            encoding="utf-8",
+        )
+        subprocess.run([wrapper, "-c"], env=env_live, capture_output=True, text=True, check=True)
+        subprocess.run([cli, "opencode", "-c"], env=env_live, capture_output=True, text=True, check=True)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    oc_calls = [c for c in oc_log.read_text(encoding="utf-8").splitlines() if c != "reload"]
+    assert len(oc_calls) == 2
+    assert "mini -m asistenteiacode/qwen4-35b-a3b-compact -c" in oc_calls[0]
+    assert "mini -m asistenteiacode/qwen4-35b-a3b-compact -c" in oc_calls[1]
+    assert not Path(env["STRATA_CALLS_LOG"]).exists()
+
+
+def test_opencode_strata_desktop_wrapper(tmp_path):
+    env = _isolated_env(tmp_path)
+    cli = str(ROOT / "bin" / "asistenteiacode")
+    wrapper = str(ROOT / "bin" / "opencode-strata-desktop")
+
+    # Sin opencode-desktop instalado devuelve error útil con el paquete CachyOS.
+    env_missing = dict(env)
+    env_missing["ASISTENTEIACODE_OPENCODE_DESKTOP_BIN"] = "none"
+    r_miss = subprocess.run([wrapper], env=env_missing, capture_output=True, text=True)
+    assert r_miss.returncode != 0
+    assert "sudo pacman -S cachyos-extra-v4/opencode-desktop" in r_miss.stderr
+
+    r_dry = subprocess.run([wrapper, "--dry-run"], env=env_missing, capture_output=True, text=True, check=True)
+    out = r_dry.stdout.strip()
+    assert "preset=strata-qwen4" in out
+    assert "mode=desktop" in out
+    assert "desktop_bin=no-instalado" in out
+    assert "mtp=off" in out
+    assert "vram_reserve=128" in out
+    assert "chunk=512" in out
+
+    # Con opencode-desktop presente y servidor Strata ya activo, sincroniza y lo lanza con hint Wayland.
+    desk_log = tmp_path / "desk_calls.log"
+    fake_desk = tmp_path / "opencode-desktop"
+    fake_desk.write_text(
+        f'#!/usr/bin/env bash\necho "HINT=${{ELECTRON_OZONE_PLATFORM_HINT:-}} ARGS=$*" >> "{desk_log}"\n',
+        encoding="utf-8",
+    )
+    fake_desk.chmod(0o755)
+
+    class _MockStrataHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = json.dumps({"object": "list", "data": [{"id": "qwen4-35b-a3b-compact"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockStrataHandler)
+    port = srv.server_port
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        env_live = dict(env)
+        env_live["ASISTENTEIACODE_OPENCODE_DESKTOP_BIN"] = str(fake_desk)
+        env_live["WAYLAND_DISPLAY"] = "wayland-1"
+        env_live.pop("ELECTRON_OZONE_PLATFORM_HINT", None)
+        Path(env_live["ASISTENTEIACODE_ENV_FILE"]).write_text(
+            f"HOST=127.0.0.1\nPORT={port}\nDEFAULT_MODEL=qwen4\nDEFAULT_EFFORT=low\n"
+            + "\n".join(line for line in Path(env["ASISTENTEIACODE_ENV_FILE"]).read_text(encoding="utf-8").splitlines() if not line.startswith(("HOST=", "PORT=")))
+            + "\n",
+            encoding="utf-8",
+        )
+        state_dir = Path(env_live["ASISTENTEIACODE_STATE_DIR"])
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "active.env").write_text(
+            "ACTIVE_BACKEND=strata\nACTIVE_MODEL=qwen4-35b-a3b:Compact\nACTIVE_PRESET=strata-qwen4\n"
+            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=65536\nACTIVE_EFFORT=low\n"
+            "ACTIVE_TOOLS=true\nACTIVE_CACHE=int8\nACTIVE_CPU_MOE_SPLIT=0\nACTIVE_LITERT_BACKEND=gpu\n"
+            "ACTIVE_SERVED_MODEL=qwen4-35b-a3b-compact\nACTIVE_MTP=off\n",
+            encoding="utf-8",
+        )
+        subprocess.run([wrapper, "--fg", "/tmp/mi-proyecto"], env=env_live, capture_output=True, text=True, check=True)
+        env_fg = dict(env_live)
+        env_fg["ASISTENTEIACODE_OPENCODE_FG"] = "1"
+        subprocess.run([cli, "opencode", "desktop", "strata-qwen4"], env=env_fg, capture_output=True, text=True, check=True)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    calls = desk_log.read_text(encoding="utf-8").splitlines()
+    assert calls[0] == "HINT=auto ARGS=--disable-gpu /tmp/mi-proyecto"
+    assert calls[1] == "HINT=auto ARGS=--disable-gpu"
+    assert not Path(env["STRATA_CALLS_LOG"]).exists()
+
+
+def test_opencode_tabby_shortcut_and_desktop_wrappers(tmp_path):
+    env = _isolated_env(tmp_path)
+    tabby_wrap = str(ROOT / "bin" / "opencode-tabby")
+    tabby_desk_wrap = str(ROOT / "bin" / "opencode-tabby-desktop")
+
+    r_dry = subprocess.run([tabby_wrap, "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    out = r_dry.stdout.strip()
+    assert "preset=qwen4 backend=tabby ctx=32768 cache=Q8 effort=low budget=1024" in out
+    assert "mode=mini" in out
+    assert "model=asistenteiacode/Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" in out
+
+    r_64 = subprocess.run([tabby_desk_wrap, "--dry-run", "--ctx", "65536", "--cache", "Q6", "--effort", "high"], env=env, capture_output=True, text=True, check=True)
+    out64 = r_64.stdout.strip()
+    assert "preset=qwen4 backend=tabby ctx=65536 cache=Q6 effort=high budget=2048" in out64
+    assert "mode=desktop" in out64
+
+    oc_bin_dir = tmp_path / "oc_bin"
+    oc_bin_dir.mkdir(parents=True, exist_ok=True)
+    oc_log = tmp_path / "oc_tabby.log"
+    fake_oc = oc_bin_dir / "opencode"
+    fake_oc.write_text(f'#!/usr/bin/env bash\necho "$*" >> "{oc_log}"\n', encoding="utf-8")
+    fake_oc.chmod(0o755)
+
+    desk_log = tmp_path / "tabby_desk.log"
+    fake_desk = tmp_path / "opencode-desktop"
+    fake_desk.write_text(f'#!/usr/bin/env bash\necho "$*" >> "{desk_log}"\n', encoding="utf-8")
+    fake_desk.chmod(0o755)
+
+    class _MockTabbyHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+        def do_GET(self):
+            if self.path == "/v1/model":
+                body = json.dumps({"id": "Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8"}).encode("utf-8")
+            elif self.path == "/v1/models":
+                body = json.dumps({"object": "list", "data": [{"id": "DeepSeek-R1-Distill-Qwen-7B-4.0bpw"}, {"id": "Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8"}]}).encode("utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), _MockTabbyHandler)
+    port = srv.server_port
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        env_live = dict(env)
+        env_live["PATH"] = f"{oc_bin_dir}:{env_live['PATH']}"
+        env_live["ASISTENTEIACODE_OPENCODE_DESKTOP_BIN"] = str(fake_desk)
+        Path(env_live["ASISTENTEIACODE_ENV_FILE"]).write_text(
+            f"HOST=127.0.0.1\nPORT={port}\nDEFAULT_MODEL=qwen4\nDEFAULT_EFFORT=low\n"
+            + "\n".join(line for line in Path(env["ASISTENTEIACODE_ENV_FILE"]).read_text(encoding="utf-8").splitlines() if not line.startswith(("HOST=", "PORT=")))
+            + "\n",
+            encoding="utf-8",
+        )
+        state_dir = Path(env_live["ASISTENTEIACODE_STATE_DIR"])
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "active.env").write_text(
+            "ACTIVE_BACKEND=tabby\nACTIVE_MODEL=Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8\nACTIVE_PRESET=qwen4\n"
+            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=32768\nACTIVE_EFFORT=low\n"
+            "ACTIVE_TOOLS=true\nACTIVE_CACHE=Q8\nACTIVE_CPU_MOE_SPLIT=176\nACTIVE_LITERT_BACKEND=gpu\n"
+            "ACTIVE_SERVED_MODEL=Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8\nACTIVE_MTP=off\n",
+            encoding="utf-8",
+        )
+        subprocess.run([tabby_wrap, "-c"], env=env_live, capture_output=True, text=True, check=True)
+        env_fg = dict(env_live)
+        env_fg["ASISTENTEIACODE_OPENCODE_FG"] = "1"
+        subprocess.run([tabby_desk_wrap, "/tmp/proj"], env=env_fg, capture_output=True, text=True, check=True)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    oc_calls = [c for c in oc_log.read_text(encoding="utf-8").splitlines() if c != "reload"]
+    assert oc_calls == ["mini -m asistenteiacode/Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8 -c"]
+    assert desk_log.read_text(encoding="utf-8").splitlines() == ["--disable-gpu /tmp/proj"]

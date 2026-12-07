@@ -2,7 +2,11 @@
 
 CLI independiente y ligera para levantar **LLMs locales solo para programar** en una API OpenAI-compatible unificada (`http://127.0.0.1:5050/v1`), conectando **OpenCode**, **Continue**, **Cline**, **aider**, **Zed** o cualquier IDE.
 
-Reutiliza los runtimes **TabbyAPI / ExLlamaV3** y **LiteRT-LM** ya instalados en `~/.asistenteia` sin cargar el asistente de voz, ni su prompt, ni Whisper/Kokoro, ni tocar la configuración de AsistenteIA.
+Soporta cuatro motores sobre un único punto de entrada:
+- **Strata** (`Niko1221/Strata`): ejecución MoE acelerada con *expert caching* en GPU + RAM + NVMe + speculative decoding `MTP` / `DFlash2`.
+- **llama.cpp** (`llama-server`): binario CUDA 13.5 oficial sin `sudo`, con reparto exacto de capas MoE (`--n-cpu-moe`), FlashAttention y `mmap` + `--lazy-mode` para tablas PLE.
+- **TabbyAPI / ExLlamaV3**: reutiliza el runtime instalado en `~/.asistenteia` sin cargar el asistente de voz.
+- **LiteRT-LM**: servidor FastAPI OpenAI-compatible puro para modelos `.litertlm`.
 
 ---
 
@@ -10,10 +14,13 @@ Reutiliza los runtimes **TabbyAPI / ExLlamaV3** y **LiteRT-LM** ya instalados en
 
 ```bash
 ln -sf /home/victor/develop/desarrollo-local/bin/asistenteiacode ~/.local/bin/asistenteiacode
+
+# Instalar llama.cpp (CUDA 13.5 oficial) y Strata CLI en espacio de usuario (sin sudo)
+asistenteiacode install-llama
+asistenteiacode install-strata
 ```
 
-Para preparar `Qwen4-35B-A3B-exl3` (`2.17bpw_h3_ng8` en 8 GiB VRAM + 16 GiB RAM + NVMe):
-
+*(Opcional para TabbyAPI / EXL3)*:
 ```bash
 asistenteiacode upgrade-exllama
 asistenteiacode pull turboderp/Qwen4-35B-A3B-exl3 2.17bpw_h3_ng8
@@ -21,59 +28,98 @@ asistenteiacode pull turboderp/Qwen4-35B-A3B-exl3 2.17bpw_h3_ng8
 
 ---
 
+## Presets calibrados para RTX 4060 Ti (8 GiB) + 15 GiB RAM + NVMe
+
+Todos los presets de programación usan contexto agéntico amplio (`32K`–`64K`) con caché KV de alta fidelidad (`int8` / `q8_0`, sin degradar a `q4_0` por defecto):
+
+| Preset | Motor | Contexto / KV | Notas |
+| --- | --- | --- | --- |
+| `strata-qwen4` | `strata` | `65536` / `int8` | Qwen4 35B-A3B Compact + PLE-Q4 (`MTP off`, `vram-reserve=128`, `chunk=512`, `RAM keep 4.0 GiB`, `recovery`) |
+| `strata-inkling` | `strata` | `65536` / `fp8` | Inkling-2-Mini SQ-10 + DFlash2 (nativo para 8 GiB VRAM) |
+| `llama-qwen3.6` | `llama` | `32768` / `q8_0` | Qwen3.6 35B-A3B IQ3_XXS (`--n-cpu-moe 24`, reutiliza GGUF local) |
+| `llama-qwen4` | `llama` | `32768` / `q8_0` | Qwen4 35B-A3B IQ2_XS (`mmap` + `lazy-mode` PLE, para comparar vs Strata) |
+| `llama-qwen3.5` | `llama` | `65536` / `q8_0` | Qwen3.5 9B Q4_K_XL (100% GPU a máxima velocidad) |
+| `qwen4` / `qwen3.5` | `tabby` | `32768` (`Q8`) | Modelos EXL3 en `~/.asistenteia/exllama/tabbyAPI` |
+
+---
+
 ## Uso diario
 
 ```bash
-# Ver presets curados y modelos locales detectados
+# Ver presets, GGUFs detectados y estado de instalación
 asistenteiacode models
 
-# Arrancar Qwen4 (híbrido GPU+CPU+SSD) o un modelo 100% GPU como Qwen3.5 / LiteRT Gemma
-asistenteiacode start qwen4
-asistenteiacode start qwen3.5
-asistenteiacode start gemma-e4b
+# Arrancar con llama.cpp (reutiliza Qwen3.6 GGUF ya existente) o Strata Qwen4 Compact
+asistenteiacode start llama-qwen3.6
+asistenteiacode start strata-qwen4
 
-# Cambiar esfuerzo de razonamiento (off | low | high | xhigh) en caliente
-asistenteiacode effort
-asistenteiacode effort off
-asistenteiacode effort high
+# Descargar cualquier GGUF adicional de Hugging Face
+asistenteiacode pull-gguf unsloth/Qwen3.5-9B-GGUF UD-Q4_K_XL
+asistenteiacode pull-gguf unsloth/Qwen4-35B-A3B-GGUF UD-IQ2_XS
 
-# Estado (endpoint, modelo, VRAM y RAM), logs y parada
+# Cambiar esfuerzo de razonamiento (off | low | high | xhigh)
+asistenteiacode effort low
+
+# Comparativa de velocidad, recall en contexto largo (~8K), tool-calling agéntico multi-turno y KV hit
+asistenteiacode bench llama-qwen3.6 strata-qwen4
+asistenteiacode bench qwen4 strata-qwen4 --agentic --effort low
+
+# Estado (endpoint, modelo, versiones de motores, VRAM y RAM), logs y parada
 asistenteiacode status
 asistenteiacode logs -f
-asistenteiacode stop            # para solo asistenteiacode
-asistenteiacode stop-all        # para todo (asistenteiacode + AsistenteIA + Ollama)
+asistenteiacode stop
+asistenteiacode stop-all
 ```
 
 ### Conectar OpenCode en un comando
 
 ```bash
-# Registra/actualiza providers.asistenteiacode en ~/.config/opencode/opencode.json (con backup)
+# Modo rápido diario (~63-68 tok/s): levanta TabbyAPI EXL3 (32K Q8, budget calibrado), sincroniza y abre OpenCode
+opencode-tabby
+opencode-tabby-desktop
+# Equivalentes desde la CLI (admite también --ctx 65536 --cache Q6):
+asistenteiacode tabby
+asistenteiacode tabby-desktop
+
+# Modo sesión larga 64K: levanta Strata con la mejor configuración medida (64K int8, MTP off,
+# vram-reserve=128, chunk=512, ram-keep=4.0 GiB, reasoning_loop_recovery=recover), sincroniza y abre OpenCode
+opencode-strata
+opencode-strata-desktop
+# Equivalentes desde la CLI:
+asistenteiacode strata
+asistenteiacode strata-desktop
+
+# Ambos admiten reenvío directo de flags a OpenCode (--tui, --effort high, -c, etc.)
+opencode-tabby -c
+opencode-strata -c
+
+# Sincronizar solo el JSON (con backup) o abrir otro preset directamente
 asistenteiacode opencode sync --all
-
-# O arranca el modelo y abre OpenCode directamente sobre él
-asistenteiacode opencode mini qwen4
-asistenteiacode opencode run qwen4 -- "revisa los tests de este repo"
+asistenteiacode opencode strata-qwen4
+asistenteiacode opencode run llama-qwen3.6 -- "revisa los tests de este repo"
 ```
-
-*(Una vez dado de alta `asistenteiacode` en `opencode.json`, cualquier `asistenteiacode start <modelo>` actualiza automáticamente OpenCode).*
 
 ---
 
 ## Opciones útiles de `start`
 
 ```bash
-asistenteiacode start qwen4 \
+asistenteiacode start llama-qwen3.6 \
+  --engine llama \
   --port 5050 \
-  --ctx 8192 \
-  --cache Q4 \
+  --ctx 32768 \
+  --cache q8_0 \
   --effort low \
-  --cpu-moe-split 176 \
+  --cpu-moe-split 24 \
   --stop-asistente
 ```
 
+- `--engine strata|llama|tabby|litert`: fuerza el motor para cualquier modelo o ruta local `.gguf`/`.strata`.
 - `--effort off|low|high|xhigh`: controla el razonamiento (`--thinking off` equivale a `--effort off`).
-- `--cpu-moe-split N`: número de expertos MoE por capa enviados a CPU/RAM (útil para afinar el equilibrio VRAM/RAM de Qwen4 en 8 GiB + 16 GiB).
-- `--backend gpu|cpu`: selecciona aceleración en modelos `.litertlm` (`gemma-e4b`, `gemma-12b`).
+- `--cpu-moe-split N`: capas/expertos MoE enviados a CPU/RAM (`--n-cpu-moe` en `llama.cpp`, `cpu_moe_split_experts` en TabbyAPI).
+- `--mtp auto|on|off`: activa o desactiva *speculative decoding* MTP en Strata (`off` por defecto en 8 GiB VRAM para `strata-qwen4`) o Qwen4 GGUF.
+- `--ram-reserve GiB`: RAM reservada al sistema en Strata (`STRATA_RAM_KEEP_GIB`, defecto `4.0`; junto con `STRATA_VRAM_RESERVE=128` y `STRATA_PREFILL_CHUNK=512`).
+- `--backend gpu|cpu`: selecciona aceleración en modelos `.litertlm`.
 - `--fg`: arranca en primer plano mostrando logs directos en terminal.
 
 ---
@@ -81,6 +127,8 @@ asistenteiacode start qwen4 \
 ## Arquitectura aislada
 
 - Config por defecto: `.env` (copia de `config/coding.env.example`).
+- Motores gestionados sin `sudo`: `~/.local/share/asistenteiacode/engines/llama.cpp` y `~/.local/bin/strata`.
 - Config generada para TabbyAPI: `state/tabby-coding.yml` (pasada con `--config`, sin tocar `~/.asistenteia/exllama/tabbyAPI/config.yml`).
-- Servidor OpenAI puro para LiteRT: `server/litert_openai_server.py` (FastAPI sobre `litert_lm.Engine` con `automatic_tool_calling=False` para devolver `tool_calls` al IDE).
+- Benchmark agéntico: `scripts/bench_coding.py` (TTFT, prefill/decode `tok/s`, *recall* a 8K y validación `tool_calls`).
+- Servidor OpenAI puro para LiteRT: `server/litert_openai_server.py`.
 - Logs y PID propios: `/tmp/asistenteiacode.log` y `/tmp/asistenteiacode.pid`.

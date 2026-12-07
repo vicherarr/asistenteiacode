@@ -40,6 +40,7 @@ cfg_set() {
 }
 
 reload_env() {
+    local def_data="${XDG_DATA_HOME:-$HOME/.local/share}/asistenteiacode"
     HOST="${ASISTENTEIACODE_HOST:-$(cfg_read HOST 127.0.0.1)}"
     PORT="${ASISTENTEIACODE_PORT:-$(cfg_read PORT 5050)}"
     DEFAULT_MODEL="$(cfg_read DEFAULT_MODEL qwen4)"
@@ -48,17 +49,47 @@ reload_env() {
     TABBY_DIR="${ASISTENTEIACODE_TABBY_DIR:-$(cfg_read TABBY_DIR "$ASISTENTEIA_DIR/exllama/tabbyAPI")}"
     LITERT_PYTHON="${ASISTENTEIACODE_LITERT_PYTHON:-$(cfg_read LITERT_PYTHON "$ASISTENTEIA_DIR/venv/bin/python")}"
     LITERT_MODELS_DIR="${ASISTENTEIACODE_LITERT_MODELS_DIR:-$(cfg_read LITERT_MODELS_DIR "$ASISTENTEIA_DIR/models")}"
+
+    ENGINES_DIR="${ASISTENTEIACODE_ENGINES_DIR:-$(cfg_read ENGINES_DIR "$def_data/engines")}"
+    LLAMA_DIR="${ASISTENTEIACODE_LLAMA_DIR:-$(cfg_read LLAMA_DIR "$ENGINES_DIR/llama.cpp")}"
+    LLAMA_SERVER_BIN="${ASISTENTEIACODE_LLAMA_SERVER_BIN:-$(cfg_read LLAMA_SERVER_BIN "")}"
+    LLAMA_CUDA_VARIANT="${ASISTENTEIACODE_LLAMA_CUDA_VARIANT:-$(cfg_read LLAMA_CUDA_VARIANT cuda-13.5)}"
+    LLAMA_MODELS_DIR="${ASISTENTEIACODE_LLAMA_MODELS_DIR:-$(cfg_read LLAMA_MODELS_DIR "$def_data/models/gguf")}"
+    EXTRA_GGUF_DIRS="${ASISTENTEIACODE_EXTRA_GGUF_DIRS:-$(cfg_read EXTRA_GGUF_DIRS "$HOME/develop/strata/models")}"
+    LLAMA_KV_CACHE="${ASISTENTEIACODE_LLAMA_KV_CACHE:-$(cfg_read LLAMA_KV_CACHE q8_0)}"
+    LLAMA_THREADS="${ASISTENTEIACODE_LLAMA_THREADS:-$(cfg_read LLAMA_THREADS 8)}"
+    LLAMA_THREADS_BATCH="${ASISTENTEIACODE_LLAMA_THREADS_BATCH:-$(cfg_read LLAMA_THREADS_BATCH 16)}"
+
+    STRATA_BIN="${ASISTENTEIACODE_STRATA_BIN:-$(cfg_read STRATA_BIN "")}"
+    STRATA_DATA_DIR="${ASISTENTEIACODE_STRATA_DATA_DIR:-$(cfg_read STRATA_DATA_DIR "")}"
+    STRATA_RAM_KEEP_GIB="${ASISTENTEIACODE_STRATA_RAM_KEEP_GIB:-$(cfg_read STRATA_RAM_KEEP_GIB 4.0)}"
+    STRATA_MTP_MODE="${ASISTENTEIACODE_STRATA_MTP_MODE:-$(cfg_read STRATA_MTP_MODE off)}"
+    STRATA_VRAM_RESERVE="${ASISTENTEIACODE_STRATA_VRAM_RESERVE:-$(cfg_read STRATA_VRAM_RESERVE 128)}"
+    STRATA_PREFILL_CHUNK="${ASISTENTEIACODE_STRATA_PREFILL_CHUNK:-$(cfg_read STRATA_PREFILL_CHUNK 512)}"
+    REASONING_BUDGET_LOW="${ASISTENTEIACODE_REASONING_BUDGET_LOW:-$(cfg_read REASONING_BUDGET_LOW 1024)}"
+    REASONING_BUDGET_HIGH="${ASISTENTEIACODE_REASONING_BUDGET_HIGH:-$(cfg_read REASONING_BUDGET_HIGH 2048)}"
+    REASONING_BUDGET_XHIGH="${ASISTENTEIACODE_REASONING_BUDGET_XHIGH:-$(cfg_read REASONING_BUDGET_XHIGH 4096)}"
 }
 
 reload_env
 
-PRESET_KEYS="qwen4 qwen3.5 qwen3.5-4bpw qwen3-8b qwen3-vl lfm2.5 deepseek-r1 gemma-e4b gemma-12b"
+PRESET_KEYS="strata-qwen4 strata-inkling llama-qwen3.6 llama-qwen4 llama-qwen3.5 qwen4 qwen3.5 qwen3.5-4bpw qwen3-8b qwen3-vl lfm2.5 deepseek-r1 gemma-e4b gemma-12b"
 
 # Formato: BACKEND|MODEL_REF|CTX|CACHE|VISION|TOOL_FMT|CPU_MOE_SPLIT|CPU_MOE_THREADS|MAX_BATCH|RESERVE_MIB|LITERT_BACKEND|DESC
 preset_meta() {
     case "$1" in
+        strata-qwen4)
+            echo "strata|qwen4-35b-a3b:Compact|65536|int8|no|qwen3_coder|0|8|1|0||Qwen4 35B-A3B Compact + PLE-Q4 (Strata 64K int8, MTP off GPU+RAM+NVMe)" ;;
+        strata-inkling)
+            echo "strata|inkling-2-mini:SQ-10|65536|fp8|no|native|0|8|1|0||Inkling-2-Mini SQ-10 + DFlash2 (Strata 64K fp8, nativo 8 GiB VRAM)" ;;
+        llama-qwen3.6)
+            echo "llama|Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf|32768|q8_0|no|jinja|24|8|2048|512||Qwen3.6 35B-A3B IQ3_XXS GGUF (llama.cpp 32K q8_0, GPU+CPU)" ;;
+        llama-qwen4)
+            echo "llama|Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf|32768|q8_0|no|jinja|24|8|2048|512||Qwen4 35B-A3B IQ2_XS GGUF (llama.cpp 32K q8_0 mmap+lazy PLE)" ;;
+        llama-qwen3.5)
+            echo "llama|Qwen3.5-9B-UD-Q4_K_XL.gguf|65536|q8_0|no|jinja|0|8|2048|256||Qwen3.5 9B Q4_K_XL GGUF (llama.cpp 64K q8_0, 100% GPU rápido)" ;;
         qwen4)
-            echo "tabby|Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8|8192|Q4|no|qwen3_coder|176|8|1|384||Qwen4 35B-A3B EXL3 2.17bpw (híbrido GPU+CPU+NVMe)" ;;
+            echo "tabby|Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8|32768|Q8|no|qwen3_coder|176|8|1|384||Qwen4 35B-A3B EXL3 2.17bpw (Tabby 32K Q8 híbrido GPU+CPU)" ;;
         qwen3.5)
             echo "tabby|Qwen3.5-9B-exl3-3.00bpw|32768|Q8|no|qwen3_5|0|0|0|96||Qwen3.5 9B EXL3 3.00bpw (100% GPU, rápido)" ;;
         qwen3.5-4bpw)
@@ -86,11 +117,54 @@ validate_effort() {
     esac
 }
 
+# Presupuesto recomendado de tokens de razonamiento según effort y salida máxima.
+# Devuelve 0 para off/none/desconocido (en Strata 0 significa ilimitado y no debe enviarse).
+effort_reasoning_budget() {
+    local effort="${1:-low}" max_out="${2:-0}"
+    local budget=0
+    case "$effort" in
+        off|none) budget=0 ;;
+        low)      budget="${REASONING_BUDGET_LOW:-1024}" ;;
+        high)     budget="${REASONING_BUDGET_HIGH:-2048}" ;;
+        xhigh)    budget="${REASONING_BUDGET_XHIGH:-4096}" ;;
+        *)        budget=0 ;;
+    esac
+    if [ "$budget" -gt 0 ] && [ "${max_out:-0}" -gt 1024 ]; then
+        local cap=$(( max_out - 1024 ))
+        if [ "$budget" -gt "$cap" ]; then
+            budget="$cap"
+        fi
+    fi
+    echo "$budget"
+}
+
+nvidia_driver_mismatch() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 1
+    local out=""
+    if out="$(nvidia-smi -L 2>&1)"; then
+        return 1
+    fi
+    case "$out" in
+        *mismatch*|*"Failed to initialize NVML"*)
+            printf '%s\n' "Desajuste kernel $(uname -r) vs driver NVIDIA ($out). Reinicia el equipo para restaurar NVML/GPU."
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+validate_backend() {
+    case "$1" in
+        tabby|litert|llama|strata) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 infer_tool_format() {
     case "$1" in
         *Qwen4*|*qwen4*)                echo "qwen3_coder" ;;
         Qwen3.5-*|Qwen3_5-*|*Qwen3.5*)  echo "qwen3_5" ;;
-        *Qwen3-Coder*)                  echo "qwen3_coder" ;;
+        *Qwen3-Coder*|*Qwen3.6*)        echo "qwen3_coder" ;;
         *Qwen3*)                        echo "qwen3" ;;
         *[Gg]emma-4*|*[Gg]emma4*)       echo "gemma4" ;;
         *LFM2*)                         echo "lfm2_5" ;;
@@ -101,10 +175,18 @@ infer_tool_format() {
 
 infer_thinking_kind() {
     case "$1" in
-        *Qwen4*|*qwen4*)                    echo "qwen4" ;;
-        *Qwen3.5*|*Qwen3_5*|*Qwen3*)        echo "qwen3" ;;
-        *DeepSeek-R1*|*R1-Distill*|*LFM2*)  echo "always" ;;
-        *)                                  echo "none" ;;
+        *Qwen4*|*qwen4*)                         echo "qwen4" ;;
+        *Qwen3.6*|*qwen3.6*|*Qwen3.5*|*Qwen3_5*|*Qwen3*) echo "qwen3" ;;
+        *DeepSeek-R1*|*R1-Distill*|*LFM2*)       echo "always" ;;
+        *)                                       echo "none" ;;
+    esac
+}
+
+model_supports_reasoning() {
+    case "$1" in
+        *inkling*|*Inkling*) echo "false" ;;
+        *Qwen4*|*qwen4*|*Qwen3*|*qwen3*|*DeepSeek-R1*|*R1-Distill*|*LFM2*) echo "true" ;;
+        *) echo "false" ;;
     esac
 }
 
@@ -138,29 +220,170 @@ resolve_litert_path() {
     return 1
 }
 
+_gguf_search_dirs() {
+    local dirs=() d
+    [ -n "${LLAMA_MODELS_DIR:-}" ] && dirs+=("$LLAMA_MODELS_DIR")
+    if [ -n "${EXTRA_GGUF_DIRS:-}" ]; then
+        local IFS=':'
+        for d in $EXTRA_GGUF_DIRS; do
+            [ -n "$d" ] && dirs+=("$d")
+        done
+    fi
+    printf '%s\n' "${dirs[@]}"
+}
+
+_is_secondary_gguf_shard() {
+    case "$1" in
+        *-00001-of-*.gguf) return 1 ;;
+        *-000[0-9][0-9]-of-*.gguf) return 0 ;;
+        *-PLE-*.gguf|*-ple-*.gguf|*mmproj*.gguf|*Vision*.gguf) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+resolve_gguf_path() {
+    local ref="$1" d cand
+    if [ -s "$ref" ] && [ "${ref%.gguf}" != "$ref" ]; then
+        echo "$ref"
+        return 0
+    fi
+    while IFS= read -r d; do
+        [ -d "$d" ] || continue
+        for cand in "$d/$ref" "$d/${ref}.gguf"; do
+            if [ -s "$cand" ] && [ "${cand%.gguf}" != "$cand" ]; then
+                echo "$cand"
+                return 0
+            fi
+        done
+        while IFS= read -r cand; do
+            [ -s "$cand" ] && { echo "$cand"; return 0; }
+        done < <(find "$d" -maxdepth 3 -type f \( -name "$ref" -o -name "${ref}.gguf" \) 2>/dev/null | head -n 1)
+    done < <(_gguf_search_dirs)
+    return 1
+}
+
+model_present_llama() {
+    resolve_gguf_path "$1" >/dev/null 2>&1
+}
+
+list_llama_models() {
+    local d f base seen="|"
+    while IFS= read -r d; do
+        [ -d "$d" ] || continue
+        while IFS= read -r f; do
+            [ -s "$f" ] || continue
+            base="$(basename "$f")"
+            _is_secondary_gguf_shard "$base" && continue
+            case "$seen" in *"|${base}|"*) continue ;; esac
+            seen="${seen}${base}|"
+            printf '%s\n' "$f"
+        done < <(find "$d" -maxdepth 3 -type f -name "*.gguf" 2>/dev/null | sort)
+    done < <(_gguf_search_dirs)
+}
+
+_strata_data_candidates() {
+    local dirs=()
+    [ -n "${STRATA_DATA_DIR:-}" ] && dirs+=("$STRATA_DATA_DIR")
+    dirs+=("${XDG_DATA_HOME:-$HOME/.local/share}/strata" "$HOME/Documents/Strata" "$HOME/.strata")
+    printf '%s\n' "${dirs[@]}"
+}
+
+model_present_strata() {
+    local ref="$1" marker="" d
+    case "$ref" in
+        qwen4-35b-a3b:Compact|*Qwen4-35B-A3B-Compact*)   marker="Qwen4-35B-A3B-Compact.strata" ;;
+        qwen4-35b-a3b:Balanced|*Qwen4-35B-A3B-Balanced*) marker="Qwen4-35B-A3B-Balanced.strata" ;;
+        qwen4-35b-a3b:Ultra|*Qwen4-35B-A3B-Ultra*)       marker="Qwen4-35B-A3B-Ultra.strata" ;;
+        inkling-2-mini:SQ-10|*Inkling-2-Mini*10*)        marker="Inkling-2-Mini-SQ*-10.strata" ;;
+        inkling-2-mini:SQ-15|*Inkling-2-Mini*15*)        marker="Inkling-2-Mini-SQ*-15.strata" ;;
+        *) [ -e "$ref" ] && return 0 ;;
+    esac
+    [ -n "$marker" ] || return 1
+    while IFS= read -r d; do
+        [ -d "$d" ] || continue
+        if find "$d" -maxdepth 4 -type f -name "$marker" -size +1M 2>/dev/null | grep -q .; then
+            return 0
+        fi
+    done < <(_strata_data_candidates)
+    return 1
+}
+
+_strata_preset_key_for_meta() {
+    case "$1" in
+        qwen4-35b-a3b:Compact) echo "strata-qwen4" ;;
+        inkling-2-mini:SQ-10)  echo "strata-inkling" ;;
+        *) echo "" ;;
+    esac
+}
+
 # Devuelve BACKEND|MODEL_REF|CTX|CACHE|VISION|TOOL_FMT|CPU_MOE_SPLIT|CPU_MOE_THREADS|MAX_BATCH|RESERVE_MIB|LITERT_BACKEND|DESC|PRESET_KEY
 resolve_model_spec() {
-    local input="$1" meta
+    local input="$1" engine_override="${2:-}" meta
+    case "$input" in
+        tabby:*)  engine_override="${engine_override:-tabby}";  input="${input#tabby:}" ;;
+        litert:*) engine_override="${engine_override:-litert}"; input="${input#litert:}" ;;
+        llama:*)  engine_override="${engine_override:-llama}";  input="${input#llama:}" ;;
+        strata:*) engine_override="${engine_override:-strata}"; input="${input#strata:}" ;;
+    esac
+
     if meta="$(preset_meta "$input" 2>/dev/null)"; then
-        echo "${meta}|${input}"
-        return 0
-    fi
-    if model_present_tabby "$input"; then
-        local tfmt cache="Q8" split=0 threads=0 batch=0 reserve=96
-        tfmt="$(infer_tool_format "$input")"
-        if [ -f "$TABBY_DIR/models/$input/ngram_embedding.safetensors" ]; then
-            cache="Q4"; split=176; threads=8; batch=1; reserve=384
+        local p_be
+        p_be="${meta%%|*}"
+        if [ -z "$engine_override" ] || [ "$engine_override" = "$p_be" ]; then
+            echo "${meta}|${input}"
+            return 0
         fi
-        echo "tabby|${input}|8192|${cache}|no|${tfmt}|${split}|${threads}|${batch}|${reserve}||Modelo local EXL3/EXL2|"
+    fi
+
+    if [ -z "$engine_override" ] || [ "$engine_override" = "tabby" ]; then
+        if model_present_tabby "$input"; then
+            local tfmt cache="Q8" split=0 threads=0 batch=0 reserve=96
+            tfmt="$(infer_tool_format "$input")"
+            if [ -f "$TABBY_DIR/models/$input/ngram_embedding.safetensors" ]; then
+                cache="Q4"; split=176; threads=8; batch=1; reserve=384
+            fi
+            echo "tabby|${input}|8192|${cache}|no|${tfmt}|${split}|${threads}|${batch}|${reserve}||Modelo local EXL3/EXL2|"
+            return 0
+        fi
+    fi
+
+    if [ -z "$engine_override" ] || [ "$engine_override" = "litert" ]; then
+        if model_present_litert "$input"; then
+            local p base
+            p="$(resolve_litert_path "$input")"
+            base="$(basename "$p")"
+            echo "litert|${base}|0|none|no||0|0|0|0|gpu|Modelo local LiteRT-LM|"
+            return 0
+        fi
+    fi
+
+    if [ -z "$engine_override" ] || [ "$engine_override" = "llama" ]; then
+        local gp
+        if gp="$(resolve_gguf_path "$input")"; then
+            local base sz_gib ctx=65536 split=0 reserve=256
+            base="$(basename "$gp")"
+            sz_gib="$(stat -c %s "$gp" 2>/dev/null | awk '{printf "%.1f", $1/1073741824}' || echo 0)"
+            if awk "BEGIN{exit !($sz_gib > 7.5)}"; then
+                ctx=32768
+                split=24
+                reserve=512
+            fi
+            echo "llama|${base}|${ctx}|${LLAMA_KV_CACHE}|no|jinja|${split}|${LLAMA_THREADS}|2048|${reserve}||Modelo local GGUF (llama.cpp)|"
+            return 0
+        fi
+    fi
+
+    if [ "$engine_override" = "strata" ] || [[ "$input" == *:* ]]; then
+        local s_ctx=65536 s_kv="int8"
+        case "$input" in
+            inkling-2-mini:*|*Inkling*) s_kv="fp8" ;;
+        esac
+        local pkey
+        pkey="$(_strata_preset_key_for_meta "$input")"
+        echo "strata|${input}|${s_ctx}|${s_kv}|no|native|0|8|1|0||Modelo Strata|${pkey}"
         return 0
     fi
-    if model_present_litert "$input"; then
-        local p base
-        p="$(resolve_litert_path "$input")"
-        base="$(basename "$p")"
-        echo "litert|${base}|0|none|no||0|0|0|0|gpu|Modelo local LiteRT-LM|"
-        return 0
-    fi
+
     return 1
 }
 
@@ -194,6 +417,35 @@ server_pid() {
 server_up() {
     local host="${1:-$HOST}" port="${2:-$PORT}"
     curl -sf --max-time 2 "http://${host}:${port}/v1/models" >/dev/null 2>&1
+}
+
+fetch_served_model_id() {
+    local host="${1:-$HOST}" port="${2:-$PORT}"
+    local active_id=""
+    active_id="$(curl -sf --max-time 2 "http://${host}:${port}/v1/model" 2>/dev/null | python3 - <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    if isinstance(data, dict) and data.get("id"):
+        print(data["id"])
+except Exception:
+    pass
+PY
+)"
+    if [ -n "$active_id" ]; then
+        printf '%s\n' "$active_id"
+        return 0
+    fi
+    curl -sf --max-time 3 "http://${host}:${port}/v1/models" 2>/dev/null | python3 - <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    items = data.get("data") or []
+    if items and isinstance(items[0], dict) and items[0].get("id"):
+        print(items[0]["id"])
+except Exception:
+    pass
+PY
 }
 
 port_in_use() {
@@ -280,6 +532,11 @@ stop_asistenteia() {
 }
 
 stop_server() {
+    load_active_state
+    if [ "${ACTIVE_BACKEND:-}" = "strata" ] && declare -F stop_strata >/dev/null 2>&1; then
+        stop_strata >/dev/null 2>&1 || true
+    fi
+
     local pid="" pgid=""
     if [ -f "$PID_FILE" ]; then
         pid="$(sed -n '1p' "$PID_FILE" 2>/dev/null | tr -d '[:space:]')"
@@ -287,7 +544,7 @@ stop_server() {
         _kill_pid_graceful "$pid" "$pgid"
         rm -f "$PID_FILE"
     fi
-    _kill_pattern "$STATE_DIR/tabby-coding\.yml|$PROJECT_DIR/server/litert_openai_server\.py"
+    _kill_pattern "$STATE_DIR/tabby-coding\.yml|$PROJECT_DIR/server/litert_openai_server\.py|llama-server.*--port ${ACTIVE_PORT:-$PORT}([[:space:]]|$)"
     if ! pgrep -f "$TABBY_DIR/main\.py" >/dev/null 2>&1; then
         _kill_pattern "$TABBY_DIR/venv/bin/python.*multiprocessing\.(spawn|resource_tracker)"
     fi
@@ -306,9 +563,13 @@ stop_all() {
     log "Deteniendo servidor de asistenteiacode..."
     stop_server
 
-    log "Deteniendo AsistenteIA y procesos residuales de TabbyAPI/LiteRT..."
+    if declare -F stop_strata >/dev/null 2>&1; then
+        stop_strata >/dev/null 2>&1 || true
+    fi
+
+    log "Deteniendo AsistenteIA y procesos residuales (TabbyAPI/LiteRT/llama.cpp/Strata)..."
     stop_asistenteia
-    _kill_pattern "$TABBY_DIR/main\.py|$TABBY_DIR/venv/bin/python.*multiprocessing\.(spawn|resource_tracker)|$ASISTENTEIA_DIR/.*(src\.main|stt_worker)"
+    _kill_pattern "$TABBY_DIR/main\.py|$TABBY_DIR/venv/bin/python.*multiprocessing\.(spawn|resource_tracker)|$ASISTENTEIA_DIR/.*(src\.main|stt_worker)|llama-server|strata-q4-lite|strata-inkling"
 
     if command -v ollama >/dev/null 2>&1; then
         local m
@@ -321,7 +582,7 @@ stop_all() {
 
     if [ "$include_opencode" = "1" ]; then
         log "Cerrando sesiones de opencode..."
-        _kill_pattern "/\.opencode/bin/opencode"
+        _kill_pattern "/\.opencode/bin/opencode|/usr/bin/opencode([[:space:]]|$)|/usr/bin/opencode-desktop|opencode-desktop/app\.asar|/usr/lib/opencode"
     fi
 
     ok "Todo detenido y memoria liberada."
@@ -346,13 +607,15 @@ ACTIVE_TOOLS=$8
 ACTIVE_CACHE=$9
 ACTIVE_CPU_MOE_SPLIT=${10}
 ACTIVE_LITERT_BACKEND=${11}
+ACTIVE_SERVED_MODEL=${12:-$2}
+ACTIVE_MTP=${13:-auto}
 EOF
 }
 
 load_active_state() {
     ACTIVE_BACKEND="" ACTIVE_MODEL="" ACTIVE_PRESET="" ACTIVE_HOST="$HOST" ACTIVE_PORT="$PORT"
-    ACTIVE_CTX=8192 ACTIVE_EFFORT="$DEFAULT_EFFORT" ACTIVE_TOOLS=true ACTIVE_CACHE=Q8
-    ACTIVE_CPU_MOE_SPLIT=0 ACTIVE_LITERT_BACKEND=gpu
+    ACTIVE_CTX=32768 ACTIVE_EFFORT="$DEFAULT_EFFORT" ACTIVE_TOOLS=true ACTIVE_CACHE=q8_0
+    ACTIVE_CPU_MOE_SPLIT=0 ACTIVE_LITERT_BACKEND=gpu ACTIVE_SERVED_MODEL="" ACTIVE_MTP="$STRATA_MTP_MODE"
     if [ -f "$STATE_DIR/active.env" ]; then
         # shellcheck disable=SC1090
         source "$STATE_DIR/active.env"

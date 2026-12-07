@@ -14,10 +14,16 @@ write_tabby_config() {
     local model_name="$1" host="$2" port="$3" ctx="$4" cache_mode="$5" vision="$6"
     local tool_fmt="$7" effort="$8" cpu_split="${9:-0}" cpu_threads="${10:-0}"
     local max_batch="${11:-0}" reserve_mib="${12:-96}"
-    local vbool=false tkind tvars_block=""
+    local vbool=false tkind tvars_block="" rbudget=0 max_out=4096
 
     [ "$vision" = "yes" ] && vbool=true
     tkind="$(infer_thinking_kind "$model_name")"
+    if [ "${ctx:-0}" -ge 8192 ]; then
+        max_out=$(( ctx / 8 ))
+        [ "$max_out" -lt 4096 ] && max_out=4096
+        [ "$max_out" -gt 16384 ] && max_out=16384
+    fi
+    rbudget="$(effort_reasoning_budget "$effort" "$max_out")"
 
     if [ "$tkind" = "qwen4" ]; then
         tvars_block="  template_vars_default:
@@ -74,9 +80,17 @@ YAML
             [ "${cpu_threads:-0}" -gt 0 ] && echo "  cpu_moe_threads: $cpu_threads"
             echo "  cpu_moe_pinned_arena: false"
         fi
+        if [ "${rbudget:-0}" -gt 0 ]; then
+            echo "  reasoning_budget_tokens: $rbudget"
+        fi
+        echo "  recurrent_checkpoint_interval_pp: 2048"
         [ -n "$tvars_block" ] && printf '%s\n' "$tvars_block"
 
         cat <<YAML
+
+memory:
+  sysmem_recurrent_cache: 1024
+  sysmem_kv_cache: 512
 
 sampling:
   temperature:
