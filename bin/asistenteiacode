@@ -18,6 +18,8 @@ source "$ROOT_DIR/lib/llama.sh"
 source "$ROOT_DIR/lib/strata.sh"
 # shellcheck source=../lib/opencode.sh
 source "$ROOT_DIR/lib/opencode.sh"
+# shellcheck source=../lib/dsh.sh
+source "$ROOT_DIR/lib/dsh.sh"
 
 usage() {
     cat <<'EOF'
@@ -37,6 +39,7 @@ Uso:
   asistenteiacode tabby [--tui|--mini|--run|--desktop] [--effort LVL] [--ctx N] [--cache Q8|Q6|Q4] [args...]
   asistenteiacode tabby-desktop [--effort LVL] [--ctx N] [--cache Q8|Q6|Q4] [--fg] [args...]
   asistenteiacode opencode [sync|run|mini|tui|desktop|status|remove|<preset>] [args...]
+  asistenteiacode dsh [sync|status] [args...]
   asistenteiacode bench [preset1 preset2 ...] [--ctx N] [--effort LVL] [--recall-tokens N] [--agentic] [--budget N]
   asistenteiacode install-llama [--backend cuda|vulkan|cpu] [--cuda 13.5|12.8] [--tag latest|bXXXX]
   asistenteiacode install-strata
@@ -58,6 +61,7 @@ Opciones de start/restart:
   --ram-reserve GiB    RAM reservada al sistema al usar Strata (defecto: 4.0 GiB en 15 GiB RAM)
   --backend gpu|cpu    Backend para modelos LiteRT (.litertlm)
   --opencode           Sincroniza ~/.config/opencode/opencode.json al arrancar
+  --dsh                Sincroniza ~/.dsh/settings.yaml al arrancar
   --fg                 Ejecuta en primer plano (logs directos en terminal)
   --stop-asistente     Detiene AsistenteIA si está ocupando la GPU/puerto
 EOF
@@ -127,7 +131,7 @@ cmd_models() {
 
 cmd_start() {
     local target="" engine_override=""
-    local host="$HOST" port="$PORT" effort="$DEFAULT_EFFORT" fg=0 sync_oc=0 stop_asist=0
+    local host="$HOST" port="$PORT" effort="$DEFAULT_EFFORT" fg=0 sync_oc=0 sync_dsh=0 stop_asist=0
     local ctx_ovr="" cache_ovr="" split_ovr="" litert_be_ovr="" mtp_ovr="" ram_keep="$STRATA_RAM_KEEP_GIB"
 
     while [ "$#" -gt 0 ]; do
@@ -167,6 +171,7 @@ cmd_start() {
             --backend)         litert_be_ovr="${2:-gpu}"; shift 2 ;;
             --backend=*)       litert_be_ovr="${1#*=}"; shift ;;
             --opencode)        sync_oc=1; shift ;;
+            --dsh)             sync_dsh=1; shift ;;
             --fg)              fg=1; shift ;;
             --stop-asistente)  stop_asist=1; shift ;;
             -h|--help)         usage; return 0 ;;
@@ -270,6 +275,7 @@ cmd_start() {
     esac
 
     opencode_auto_sync_if_configured "$sync_oc"
+    [ "$sync_dsh" = "1" ] && dsh_sync --quiet || true
 }
 
 cmd_effort() {
@@ -293,8 +299,8 @@ cmd_effort() {
     load_active_state
     if server_pid >/dev/null 2>&1 || { [ -n "$ACTIVE_BACKEND" ] && server_up "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}"; }; then
         if [ "$ACTIVE_BACKEND" = "strata" ] && server_up "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}"; then
-            if strata_apply_settings "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}" "$new_effort" "${ACTIVE_CTX:-65536}"; then
-                save_active_state "$ACTIVE_BACKEND" "$ACTIVE_MODEL" "$ACTIVE_PRESET" "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}" "${ACTIVE_CTX:-65536}" "$new_effort" "${ACTIVE_TOOLS:-true}" "${ACTIVE_CACHE:-int8}" "${ACTIVE_CPU_MOE_SPLIT:-0}" "${ACTIVE_LITERT_BACKEND:-gpu}" "${ACTIVE_SERVED_MODEL:-$ACTIVE_MODEL}" "${ACTIVE_MTP:-$STRATA_MTP_MODE}"
+            if strata_apply_settings "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}" "$new_effort" "${ACTIVE_CTX:-131072}"; then
+                save_active_state "$ACTIVE_BACKEND" "$ACTIVE_MODEL" "$ACTIVE_PRESET" "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}" "${ACTIVE_CTX:-131072}" "$new_effort" "${ACTIVE_TOOLS:-true}" "${ACTIVE_CACHE:-int8}" "${ACTIVE_CPU_MOE_SPLIT:-0}" "${ACTIVE_LITERT_BACKEND:-gpu}" "${ACTIVE_SERVED_MODEL:-$ACTIVE_MODEL}" "${ACTIVE_MTP:-$STRATA_MTP_MODE}"
                 ok "Effort aplicado en vivo en Strata ($new_effort) sin reiniciar el modelo."
                 return 0
             fi
@@ -526,7 +532,7 @@ _cmd_backend_opencode() {
         strata)
             preset="strata-qwen4"
             backend="strata"
-            ctx="65536"
+            ctx="131072"
             cache="int8"
             mref_default="qwen4-35b-a3b:Compact"
             ;;
@@ -581,11 +587,11 @@ EOF
     case "$ctx" in ''|*[!0-9]*) err "Contexto inválido: '$ctx'"; return 1 ;; esac
 
     if [ "$backend" = "strata" ]; then
-        # Parámetros empíricos verificados en Qwen4 Compact (chunk=512 duplica el prefill y 64K mantiene latencia ~32K).
-        STRATA_RAM_KEEP_GIB="4.0"
+        # Parámetros calibrados en Qwen4 Compact para 128K + Emulador/Gradle (5 GiB RAM libre, 1024 MiB VRAM libre).
+        STRATA_RAM_KEEP_GIB="${ASISTENTEIACODE_STRATA_RAM_KEEP_GIB:-5.0}"
         STRATA_MTP_MODE="off"
-        STRATA_VRAM_RESERVE="128"
-        STRATA_PREFILL_CHUNK="512"
+        STRATA_VRAM_RESERVE="${ASISTENTEIACODE_STRATA_VRAM_RESERVE:-1024}"
+        STRATA_PREFILL_CHUNK="${ASISTENTEIACODE_STRATA_PREFILL_CHUNK:-512}"
     fi
 
     local target_effort="${effort_ovr:-$DEFAULT_EFFORT}"
@@ -641,7 +647,7 @@ EOF
     if [ "$needs_start" = "1" ]; then
         local start_flags=(--engine "$backend" --ctx "$ctx" --cache "$cache" --effort "$target_effort" --opencode)
         if [ "$backend" = "strata" ]; then
-            start_flags+=(--mtp off --ram-reserve 4.0)
+            start_flags+=(--mtp off --ram-reserve "$STRATA_RAM_KEEP_GIB")
         fi
         cmd_start "$preset" "${start_flags[@]}" || return 1
     fi
@@ -705,6 +711,16 @@ main() {
                         err "Subcomando opencode desconocido: $sub (usa: sync|run|mini|tui|desktop|status|remove o <preset>)"
                         return 1
                     fi ;;
+            esac ;;
+        dsh)
+            local sub="${1:-sync}"
+            [ "$#" -gt 0 ] && shift
+            case "$sub" in
+                sync)   dsh_sync "$@" ;;
+                status) dsh_status ;;
+                *)
+                    err "Subcomando dsh desconocido: $sub (usa: sync|status)"
+                    return 1 ;;
             esac ;;
         -h|--help|help)  usage ;;
         *)               err "Comando desconocido: $cmd"; usage; return 1 ;;

@@ -7,6 +7,7 @@ STATE_DIR="${ASISTENTEIACODE_STATE_DIR:-$PROJECT_DIR/state}"
 PID_FILE="${ASISTENTEIACODE_PID_FILE:-/tmp/asistenteiacode.pid}"
 LOG_FILE="${ASISTENTEIACODE_LOG_FILE:-/tmp/asistenteiacode.log}"
 OPENCODE_CONFIG="${ASISTENTEIACODE_OPENCODE_CONFIG:-$HOME/.config/opencode/opencode.json}"
+DSH_SETTINGS="${ASISTENTEIACODE_DSH_SETTINGS:-$HOME/.dsh/settings.yaml}"
 
 if [ -t 1 ]; then
     C_RESET=$'\033[0m'; C_B=$'\033[1m'; C_BLUE=$'\033[1;34m'
@@ -62,9 +63,9 @@ reload_env() {
 
     STRATA_BIN="${ASISTENTEIACODE_STRATA_BIN:-$(cfg_read STRATA_BIN "")}"
     STRATA_DATA_DIR="${ASISTENTEIACODE_STRATA_DATA_DIR:-$(cfg_read STRATA_DATA_DIR "")}"
-    STRATA_RAM_KEEP_GIB="${ASISTENTEIACODE_STRATA_RAM_KEEP_GIB:-$(cfg_read STRATA_RAM_KEEP_GIB 4.0)}"
+    STRATA_RAM_KEEP_GIB="${ASISTENTEIACODE_STRATA_RAM_KEEP_GIB:-$(cfg_read STRATA_RAM_KEEP_GIB 5.0)}"
     STRATA_MTP_MODE="${ASISTENTEIACODE_STRATA_MTP_MODE:-$(cfg_read STRATA_MTP_MODE off)}"
-    STRATA_VRAM_RESERVE="${ASISTENTEIACODE_STRATA_VRAM_RESERVE:-$(cfg_read STRATA_VRAM_RESERVE 128)}"
+    STRATA_VRAM_RESERVE="${ASISTENTEIACODE_STRATA_VRAM_RESERVE:-$(cfg_read STRATA_VRAM_RESERVE 1024)}"
     STRATA_PREFILL_CHUNK="${ASISTENTEIACODE_STRATA_PREFILL_CHUNK:-$(cfg_read STRATA_PREFILL_CHUNK 512)}"
     REASONING_BUDGET_LOW="${ASISTENTEIACODE_REASONING_BUDGET_LOW:-$(cfg_read REASONING_BUDGET_LOW 1024)}"
     REASONING_BUDGET_HIGH="${ASISTENTEIACODE_REASONING_BUDGET_HIGH:-$(cfg_read REASONING_BUDGET_HIGH 2048)}"
@@ -73,13 +74,13 @@ reload_env() {
 
 reload_env
 
-PRESET_KEYS="strata-qwen4 strata-inkling llama-qwen3.6 llama-qwen4 llama-qwen3.5 qwen4 qwen3.5 qwen3.5-4bpw qwen3-8b qwen3-vl lfm2.5 deepseek-r1 gemma-e4b gemma-12b"
+PRESET_KEYS="strata-qwen4 strata-inkling llama-qwen3.6 llama-qwen4 llama-qwen3.5 qwen4 qwen3.5 qwen3.5-128k qwen3.5-4bpw qwen3-8b qwen3-vl lfm2.5 deepseek-r1 gemma-e4b gemma-12b"
 
 # Formato: BACKEND|MODEL_REF|CTX|CACHE|VISION|TOOL_FMT|CPU_MOE_SPLIT|CPU_MOE_THREADS|MAX_BATCH|RESERVE_MIB|LITERT_BACKEND|DESC
 preset_meta() {
     case "$1" in
         strata-qwen4)
-            echo "strata|qwen4-35b-a3b:Compact|65536|int8|no|qwen3_coder|0|8|1|0||Qwen4 35B-A3B Compact + PLE-Q4 (Strata 64K int8, MTP off GPU+RAM+NVMe)" ;;
+            echo "strata|qwen4-35b-a3b:Compact|131072|int8|no|qwen3_coder|0|8|1|0||Qwen4 35B-A3B Compact + PLE-Q4 (Strata 128K int8, MTP off GPU+RAM+NVMe)" ;;
         strata-inkling)
             echo "strata|inkling-2-mini:SQ-10|65536|fp8|no|native|0|8|1|0||Inkling-2-Mini SQ-10 + DFlash2 (Strata 64K fp8, nativo 8 GiB VRAM)" ;;
         llama-qwen3.6)
@@ -92,6 +93,8 @@ preset_meta() {
             echo "tabby|Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8|32768|Q8|no|qwen3_coder|176|8|1|384||Qwen4 35B-A3B EXL3 2.17bpw (Tabby 32K Q8 híbrido GPU+CPU)" ;;
         qwen3.5)
             echo "tabby|Qwen3.5-9B-exl3-3.00bpw|32768|Q8|no|qwen3_5|0|0|0|96||Qwen3.5 9B EXL3 3.00bpw (100% GPU, rápido)" ;;
+        qwen3.5-128k)
+            echo "tabby|Qwen3.5-9B-exl3-3.00bpw|131072|Q4|no|qwen3_5|0|0|0|128||Qwen3.5 9B EXL3 3.00bpw (100% GPU, 128K Q4 respaldo Android)" ;;
         qwen3.5-4bpw)
             echo "tabby|Qwen3.5-9B-exl3-4.00bpw|16384|Q8|no|qwen3_5|0|0|0|96||Qwen3.5 9B EXL3 4.00bpw (100% GPU, mayor precisión)" ;;
         qwen3-8b)
@@ -316,6 +319,17 @@ _strata_preset_key_for_meta() {
     esac
 }
 
+_strata_default_served_id() {
+    case "$1" in
+        qwen4-35b-a3b:Compact)   echo "qwen4-35b-a3b-compact" ;;
+        qwen4-35b-a3b:Balanced)  echo "qwen4-35b-a3b-balanced" ;;
+        qwen4-35b-a3b:Ultra)     echo "qwen4-35b-a3b-ultra" ;;
+        inkling-2-mini:SQ-10)    echo "inkling-2-mini-sq-10" ;;
+        inkling-2-mini:SQ-15)    echo "inkling-2-mini-sq-15" ;;
+        *) printf '%s\n' "$1" | tr '[:upper:]:' '[:lower:]-' ;;
+    esac
+}
+
 # Devuelve BACKEND|MODEL_REF|CTX|CACHE|VISION|TOOL_FMT|CPU_MOE_SPLIT|CPU_MOE_THREADS|MAX_BATCH|RESERVE_MIB|LITERT_BACKEND|DESC|PRESET_KEY
 resolve_model_spec() {
     local input="$1" engine_override="${2:-}" meta
@@ -374,9 +388,9 @@ resolve_model_spec() {
     fi
 
     if [ "$engine_override" = "strata" ] || [[ "$input" == *:* ]]; then
-        local s_ctx=65536 s_kv="int8"
+        local s_ctx=131072 s_kv="int8"
         case "$input" in
-            inkling-2-mini:*|*Inkling*) s_kv="fp8" ;;
+            inkling-2-mini:*|*Inkling*) s_ctx=65536; s_kv="fp8" ;;
         esac
         local pkey
         pkey="$(_strata_preset_key_for_meta "$input")"

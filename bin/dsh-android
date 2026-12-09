@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Launcher unificado para desarrollo Android con DeepSeek Harness (perfil android-studio).
+
+set -uo pipefail
+
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+export JAVA_HOME="${JAVA_HOME:-$HOME/.local/share/JetBrains/Toolbox/apps/android-studio/jbr}"
+export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$JAVA_HOME/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "$ROOT_DIR/lib/common.sh"
+# shellcheck source=../lib/strata.sh
+source "$ROOT_DIR/lib/strata.sh"
+# shellcheck source=../lib/dsh.sh
+source "$ROOT_DIR/lib/dsh.sh"
+
+usage_dsh_android() {
+    cat <<'EOF'
+Uso: dsh-android [opciones] [-- args_dsh...]
+
+Prepara el entorno completo de diseño/desarrollo Android:
+  1. Arranca/verifica el LLM local (por defecto: strata-qwen4 128K int8 -> qwen4-35b-a3b-compact)
+  2. Sincroniza ~/.dsh/settings.yaml con el modelo activo
+  3. Arranca el emulador medium_phone con ventana gráfica (QT_QPA_PLATFORM=xcb)
+  4. Abre DeepSeek Harness con el perfil android-studio
+
+Opciones:
+  --strata          Usa Strata Qwen4 Compact 128K int8 (defecto estable)
+  --tabby           Usa TabbyAPI Qwen3.5 9B 128K Q4 (ligero en RAM si compilas pesado)
+  --preset NAME     Fuerza otro preset de asistenteiacode
+  --ctx N           Ventana de contexto (defecto: 131072)
+  --effort LVL      Effort inicial: off | low | high | xhigh
+  --avd NAME        AVD del emulador (defecto: medium_phone)
+  --headless        Arranca el emulador sin ventana (ahorra ~740 MiB VRAM)
+  --no-emu          No arranca el emulador automáticamente
+  --webapp          Modo escritorio: ejecuta dsh en segundo plano y abre la ventana webapp (:3080)
+  --dry-run         Muestra el plan de arranque sin modificar ni lanzar procesos
+  -h, --help        Muestra esta ayuda
+EOF
+}
+
+preset="strata-qwen4"
+ctx_ovr=""
+effort_ovr=""
+avd="medium_phone"
+emu_mode="gui"
+webapp=0
+dry_run=0
+dsh_args=()
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --strata)    preset="strata-qwen4"; shift ;;
+        --tabby)     preset="qwen3.5-128k"; shift ;;
+        --preset)    preset="${2:-}"; shift 2 ;;
+        --preset=*)  preset="${1#*=}"; shift ;;
+        --ctx)       ctx_ovr="${2:-}"; shift 2 ;;
+        --ctx=*)     ctx_ovr="${1#*=}"; shift ;;
+        --effort)    effort_ovr="${2:-}"; shift 2 ;;
+        --effort=*)  effort_ovr="${1#*=}"; shift ;;
+        --avd)       avd="${2:-medium_phone}"; shift 2 ;;
+        --avd=*)     avd="${1#*=}"; shift ;;
+        --headless)  emu_mode="headless"; shift ;;
+        --no-emu)    emu_mode="none"; shift ;;
+        --webapp)    webapp=1; shift ;;
+        --dry-run)   dry_run=1; shift ;;
+        -h|--help)   usage_dsh_android; exit 0 ;;
+        --)          shift; dsh_args+=("$@"); break ;;
+        *)           dsh_args+=("$1"); shift ;;
+    esac
+done
+
+spec="$(resolve_model_spec "$preset")" || {
+    err "Preset desconocido: $preset"
+    exit 1
+}
+IFS='|' read -r be mref spec_ctx cache _ _ _ _ _ _ _ _ _ <<<"$spec"
+ctx="${ctx_ovr:-$spec_ctx}"
+effort="${effort_ovr:-$DEFAULT_EFFORT}"
+dsh_model="$(_dsh_served_model_id "$be" "$mref" "")"
+
+load_active_state
+needs_start=0
+if ! server_up "$HOST" "$PORT" \
+    || [ "${ACTIVE_BACKEND:-}" != "$be" ] \
+    || [ "${ACTIVE_MODEL:-}" != "$mref" ] \
+    || [ "${ACTIVE_CTX:-0}" != "$ctx" ] \
+    || { [ -n "$effort_ovr" ] && [ "${ACTIVE_EFFORT:-}" != "$effort_ovr" ]; }; then
+    needs_start=1
+fi
+
+if [ "$dry_run" = "1" ]; then
+    echo "preset=$preset backend=$be ctx=$ctx cache=$cache effort=$effort ram_keep=$STRATA_RAM_KEEP_GIB vram_reserve=$STRATA_VRAM_RESERVE dsh_model=$dsh_model avd=$avd emu_mode=$emu_mode webapp=$webapp needs_start=$needs_start profile=android-studio"
+    exit 0
+fi
+
+if [ "$needs_start" = "1" ]; then
+    start_args=("$preset" --ctx "$ctx" --effort "$effort" --dsh)
+    if [ "$be" = "strata" ]; then
+        start_args+=(--ram-reserve "$STRATA_RAM_KEEP_GIB" --mtp off)
+    fi
+    "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}" || exit 1
+else
+    "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet || exit 1
+fi
+
+if [ "$emu_mode" != "none" ]; then
+    if ! command -v adb >/dev/null 2>&1 || ! adb devices 2>/dev/null | grep -qE $'\tdevice$'; then
+        if [ "$emu_mode" = "headless" ]; then
+            android emulator start --headless "$avd" || exit 1
+        else
+            QT_QPA_PLATFORM=xcb android emulator start "$avd" || exit 1
+        fi
+    fi
+fi
+
+dsh_bin="${ASISTENTEIACODE_DSH_BIN:-dsh}"
+if [ "$webapp" = "1" ]; then
+    mkdir -p "$HOME/.local/share/dsh"
+    dsh_log="$HOME/.local/share/dsh/android-studio.log"
+    if ! ss -ltn 2>/dev/null | grep -q ':3080 ' \
+        && ! pgrep -f "dsh.*--profile android-studio" >/dev/null 2>&1; then
+        : > "$dsh_log"
+        setsid "$dsh_bin" --profile android-studio --no-open "${dsh_args[@]}" >> "$dsh_log" 2>&1 </dev/null &
+    fi
+    dsh_url=""
+    i=0
+    while [ "$i" -lt 30 ]; do
+        dsh_url="$(grep -oE 'http://127\.0\.0\.1:3080/\?token=[^[:space:]]+' "$dsh_log" 2>/dev/null | tail -n 1 || true)"
+        [ -n "$dsh_url" ] && curl -sfL --max-time 1 "$dsh_url" >/dev/null 2>&1 && break
+        sleep 0.5
+        i=$((i + 1))
+    done
+    [ -n "$dsh_url" ] || dsh_url="http://127.0.0.1:3080"
+    if command -v omarchy-launch-webapp >/dev/null 2>&1; then
+        exec omarchy-launch-webapp "$dsh_url"
+    else
+        exec xdg-open "$dsh_url"
+    fi
+fi
+
+exec "$dsh_bin" --profile android-studio "${dsh_args[@]}"

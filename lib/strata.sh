@@ -87,7 +87,7 @@ strata_build_launch_args() {
             ;;
     esac
 
-    [ "${ctx:-0}" -gt 0 ] || ctx=65536
+    [ "${ctx:-0}" -gt 0 ] || ctx=131072
     local kv
     kv="$(_strata_norm_kv "$cache")"
 
@@ -150,7 +150,7 @@ stop_strata() {
 }
 
 strata_apply_settings() {
-    local host="${1:-$HOST}" port="${2:-$PORT}" effort="${3:-$DEFAULT_EFFORT}" ctx="${4:-65536}"
+    local host="${1:-$HOST}" port="${2:-$PORT}" effort="${3:-$DEFAULT_EFFORT}" ctx="${4:-131072}"
     local strata_effort="$effort" max_out=4096 budget=0 payload
     [ "$strata_effort" = "off" ] && strata_effort="none"
     if [ "${ctx:-0}" -ge 8192 ]; then
@@ -180,7 +180,7 @@ _strata_prepare_serve_profile() {
     local launch_dir="${ASISTENTEIACODE_STRATA_LAUNCH_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/strata/launch}"
     [ -d "$launch_dir" ] || return 1
 
-    [ "${ctx:-0}" -gt 0 ] || ctx=65536
+    [ "${ctx:-0}" -gt 0 ] || ctx=131072
     local max_out=4096 budget=0
     if [ "$ctx" -ge 8192 ]; then
         max_out=$(( ctx / 8 ))
@@ -298,6 +298,12 @@ args = _set_flag(args, "--chunk", chunk)
 new_cfg["args"] = args
 new_cfg["args_derived"] = list(args)
 new_cfg["args_written"] = list(args)
+user_args = list(new_cfg.get("user_args") or [])
+if _flag_val(user_args, "--vram-reserve") or vram_reserve not in ("", "auto"):
+    user_args = _set_flag(user_args, "--vram-reserve", vram_reserve)
+if _flag_val(user_args, "--chunk") or chunk not in ("", "auto"):
+    user_args = _set_flag(user_args, "--chunk", chunk)
+new_cfg["user_args"] = user_args
 new_cfg["host"] = host
 new_cfg["port"] = port
 new_cfg["open_browser"] = False
@@ -346,7 +352,7 @@ start_strata() {
         if [ "$fg" = "1" ]; then
             "$bin" serve --profile "$profile" 2>&1 | tee "$LOG_FILE" || return 1
         else
-            nohup "$bin" serve --profile "$profile" >"$LOG_FILE" 2>&1 </dev/null &
+            setsid "$bin" serve --profile "$profile" >"$LOG_FILE" 2>&1 </dev/null &
             serve_pid=$!
         fi
     else

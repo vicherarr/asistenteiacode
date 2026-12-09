@@ -263,9 +263,9 @@ def test_strata_build_launch_args_and_stop(tmp_path):
     assert "--mtp" in args_q4 and args_q4[args_q4.index("--mtp") + 1] == "off"
     assert "--effort" in args_q4 and args_q4[args_q4.index("--effort") + 1] == "low"
     assert "--port" in args_q4 and args_q4[args_q4.index("--port") + 1] == "5050"
-    assert "STRATA_RAM_KEEP_GIB=4.0" in args_q4
+    assert "STRATA_RAM_KEEP_GIB=5.0" in args_q4
     assert "STRATA_PIN_BY_NEED=1" in args_q4
-    assert "vram-reserve=128" in args_q4
+    assert "vram-reserve=1024" in args_q4
     assert "chunk=512" in args_q4
     assert "--no-tui" in args_q4 and "--yes" in args_q4 and "--restart" in args_q4
 
@@ -304,6 +304,7 @@ def test_strata_serve_profile_and_live_effort(tmp_path):
     (launch_dir / "compact-64k.json").write_text(json.dumps({
         "exe": "component:strata-q4-lite/strata-q4-lite",
         "args": ["--model", str(fake_model), "--max-ctx", "65536", "--kv", "int8", "--vram-reserve", "128", "--chunk", "256"],
+        "user_args": ["--vram-reserve", "128", "--chunk", "256"],
         "cwd": str(tmp_path),
         "model_name": "qwen4-35b-a3b-compact",
         "drafting": "off",
@@ -314,7 +315,7 @@ def test_strata_serve_profile_and_live_effort(tmp_path):
     env_p = dict(env)
     env_p["ASISTENTEIACODE_STRATA_LAUNCH_DIR"] = str(launch_dir)
     out_prof = subprocess.run(
-        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; source "{ROOT}/lib/strata.sh"; _strata_prepare_serve_profile "qwen4-35b-a3b:Compact" "127.0.0.1" "5050" "65536" "int8" "low" "off" "4.0" "128" "512"'],
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; source "{ROOT}/lib/strata.sh"; _strata_prepare_serve_profile "qwen4-35b-a3b:Compact" "127.0.0.1" "5050" "65536" "int8" "low" "off" "4.0" "512" "512"'],
         env=env_p, capture_output=True, text=True, check=True,
     ).stdout.strip()
     prof = json.loads(Path(out_prof).read_text(encoding="utf-8"))
@@ -322,6 +323,9 @@ def test_strata_serve_profile_and_live_effort(tmp_path):
     assert prof["effort_position"] == "end"
     assert prof["reasoning_budget_tokens"] == 1024
     assert prof["args"][prof["args"].index("--chunk") + 1] == "512"
+    assert prof["args"][prof["args"].index("--vram-reserve") + 1] == "512"
+    assert prof["user_args"][prof["user_args"].index("--vram-reserve") + 1] == "512"
+    assert prof["user_args"][prof["user_args"].index("--chunk") + 1] == "512"
     assert prof["open_browser"] is False
 
     # En effort=off no debe inyectar reasoning_budget_tokens=0 (que en Strata es ilimitado).
@@ -374,7 +378,7 @@ def test_strata_serve_profile_and_live_effort(tmp_path):
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / "active.env").write_text(
             "ACTIVE_BACKEND=strata\nACTIVE_MODEL=qwen4-35b-a3b:Compact\nACTIVE_PRESET=strata-qwen4\n"
-            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=65536\nACTIVE_EFFORT=low\n"
+            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=131072\nACTIVE_EFFORT=low\n"
             "ACTIVE_TOOLS=true\nACTIVE_CACHE=int8\nACTIVE_CPU_MOE_SPLIT=0\nACTIVE_LITERT_BACKEND=gpu\n"
             "ACTIVE_SERVED_MODEL=qwen4-35b-a3b-compact\nACTIVE_MTP=off\n",
             encoding="utf-8",
@@ -720,11 +724,11 @@ def test_opencode_strata_shortcut_and_wrapper(tmp_path):
     r_dry = subprocess.run([cli, "strata", "--dry-run"], env=env, capture_output=True, text=True, check=True)
     out = r_dry.stdout.strip()
     assert "preset=strata-qwen4" in out
-    assert "ctx=65536" in out
+    assert "ctx=131072" in out
     assert "cache=int8" in out
     assert "mtp=off" in out
-    assert "ram_keep=4.0" in out
-    assert "vram_reserve=128" in out
+    assert "ram_keep=5.0" in out
+    assert "vram_reserve=1024" in out
     assert "chunk=512" in out
     assert "mode=mini" in out
     assert "model=asistenteiacode/qwen4-35b-a3b-compact" in out
@@ -742,8 +746,8 @@ def test_opencode_strata_shortcut_and_wrapper(tmp_path):
     )
     out_w = r_wrap.stdout.strip()
     assert "mtp=off" in out_w
-    assert "ram_keep=4.0" in out_w
-    assert "vram_reserve=128" in out_w
+    assert "ram_keep=5.0" in out_w
+    assert "vram_reserve=1024" in out_w
     assert "chunk=512" in out_w
     assert "budget=2048" in out_w
     assert "effort=high" in out_w
@@ -792,7 +796,7 @@ def test_opencode_strata_shortcut_and_wrapper(tmp_path):
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / "active.env").write_text(
             "ACTIVE_BACKEND=strata\nACTIVE_MODEL=qwen4-35b-a3b:Compact\nACTIVE_PRESET=strata-qwen4\n"
-            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=65536\nACTIVE_EFFORT=low\n"
+            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=131072\nACTIVE_EFFORT=low\n"
             "ACTIVE_TOOLS=true\nACTIVE_CACHE=int8\nACTIVE_CPU_MOE_SPLIT=0\nACTIVE_LITERT_BACKEND=gpu\n"
             "ACTIVE_SERVED_MODEL=qwen4-35b-a3b-compact\nACTIVE_MTP=off\n",
             encoding="utf-8",
@@ -828,7 +832,7 @@ def test_opencode_strata_desktop_wrapper(tmp_path):
     assert "mode=desktop" in out
     assert "desktop_bin=no-instalado" in out
     assert "mtp=off" in out
-    assert "vram_reserve=128" in out
+    assert "vram_reserve=1024" in out
     assert "chunk=512" in out
 
     # Con opencode-desktop presente y servidor Strata ya activo, sincroniza y lo lanza con hint Wayland.
@@ -874,7 +878,7 @@ def test_opencode_strata_desktop_wrapper(tmp_path):
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / "active.env").write_text(
             "ACTIVE_BACKEND=strata\nACTIVE_MODEL=qwen4-35b-a3b:Compact\nACTIVE_PRESET=strata-qwen4\n"
-            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=65536\nACTIVE_EFFORT=low\n"
+            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=131072\nACTIVE_EFFORT=low\n"
             "ACTIVE_TOOLS=true\nACTIVE_CACHE=int8\nACTIVE_CPU_MOE_SPLIT=0\nACTIVE_LITERT_BACKEND=gpu\n"
             "ACTIVE_SERVED_MODEL=qwen4-35b-a3b-compact\nACTIVE_MTP=off\n",
             encoding="utf-8",
@@ -908,6 +912,12 @@ def test_opencode_tabby_shortcut_and_desktop_wrappers(tmp_path):
     out64 = r_64.stdout.strip()
     assert "preset=qwen4 backend=tabby ctx=65536 cache=Q6 effort=high budget=2048" in out64
     assert "mode=desktop" in out64
+
+    spec_128 = subprocess.run(
+        ["bash", "-c", f'source "{ROOT}/lib/common.sh"; resolve_model_spec "qwen3.5-128k"'],
+        env=env, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert spec_128.startswith("tabby|Qwen3.5-9B-exl3-3.00bpw|131072|Q4|")
 
     oc_bin_dir = tmp_path / "oc_bin"
     oc_bin_dir.mkdir(parents=True, exist_ok=True)
@@ -973,3 +983,65 @@ def test_opencode_tabby_shortcut_and_desktop_wrappers(tmp_path):
     oc_calls = [c for c in oc_log.read_text(encoding="utf-8").splitlines() if c != "reload"]
     assert oc_calls == ["mini -m asistenteiacode/Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8 -c"]
     assert desk_log.read_text(encoding="utf-8").splitlines() == ["--disable-gpu /tmp/proj"]
+
+
+def test_dsh_sync_and_dsh_android_launcher(tmp_path):
+    env = _isolated_env(tmp_path)
+    dsh_cfg = tmp_path / "dsh_settings.yaml"
+    dsh_cfg.write_text(
+        "agent-default-model:\n"
+        "  provider: asistenteiacode\n"
+        "  model: old-model\n"
+        "llm-pi-ai:\n"
+        "  providers:\n"
+        "    asistenteiacode:\n"
+        "      baseURL: http://127.0.0.1:5050/v1\n"
+        "      models:\n"
+        "        - id: qwen4-35b-a3b-compact\n"
+        "          contextWindow: 65536\n"
+        "          maxTokens: 8192\n"
+        "          reasoningEfforts:\n"
+        "            off: off\n"
+        "            low: low\n",
+        encoding="utf-8",
+    )
+    env["ASISTENTEIACODE_DSH_SETTINGS"] = str(dsh_cfg)
+
+    cli = str(ROOT / "bin" / "asistenteiacode")
+    launcher = str(ROOT / "bin" / "dsh-android")
+
+    r_dry = subprocess.run([launcher, "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    out = r_dry.stdout.strip()
+    assert "preset=strata-qwen4" in out
+    assert "ctx=131072" in out
+    assert "ram_keep=5.0" in out
+    assert "vram_reserve=1024" in out
+    assert "dsh_model=qwen4-35b-a3b-compact" in out
+    assert "emu_mode=gui" in out
+    assert "profile=android-studio" in out
+
+    r_tab = subprocess.run([launcher, "--tabby", "--headless", "--webapp", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    out_t = r_tab.stdout.strip()
+    assert "preset=qwen3.5-128k" in out_t
+    assert "dsh_model=Qwen3.5-9B-exl3-3.00bpw" in out_t
+    assert "emu_mode=headless" in out_t
+    assert "webapp=1" in out_t
+
+    state_dir = Path(env["ASISTENTEIACODE_STATE_DIR"])
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "active.env").write_text(
+        "ACTIVE_BACKEND=strata\nACTIVE_MODEL=qwen4-35b-a3b:Compact\nACTIVE_PRESET=strata-qwen4\n"
+        "ACTIVE_HOST=127.0.0.1\nACTIVE_PORT=5050\nACTIVE_CTX=131072\nACTIVE_EFFORT=low\n"
+        "ACTIVE_SERVED_MODEL=qwen4-35b-a3b-compact\n",
+        encoding="utf-8",
+    )
+    subprocess.run([cli, "dsh", "sync"], env=env, capture_output=True, text=True, check=True)
+    assert (tmp_path / "dsh_settings.yaml.bak-asistenteiacode").exists()
+
+    import yaml
+    synced = yaml.safe_load(dsh_cfg.read_text(encoding="utf-8"))
+    assert synced["agent-default-model"]["model"] == "qwen4-35b-a3b-compact"
+    m_entry = next(m for m in synced["llm-pi-ai"]["providers"]["asistenteiacode"]["models"] if m["id"] == "qwen4-35b-a3b-compact")
+    assert m_entry["contextWindow"] == 131072
+    assert m_entry["maxTokens"] == 16384
+    assert m_entry["reasoningEfforts"]["off"] == "off"

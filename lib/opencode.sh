@@ -10,17 +10,6 @@ sys.exit(0 if "asistenteiacode" in (d.get("providers") or {}) else 1)
 PY
 }
 
-_strata_default_served_id() {
-    case "$1" in
-        qwen4-35b-a3b:Compact)   echo "qwen4-35b-a3b-compact" ;;
-        qwen4-35b-a3b:Balanced)  echo "qwen4-35b-a3b-balanced" ;;
-        qwen4-35b-a3b:Ultra)     echo "qwen4-35b-a3b-ultra" ;;
-        inkling-2-mini:SQ-10)    echo "inkling-2-mini-sq-10" ;;
-        inkling-2-mini:SQ-15)    echo "inkling-2-mini-sq-15" ;;
-        *) printf '%s\n' "$1" | tr '[:upper:]:' '[:lower:]-' ;;
-    esac
-}
-
 _collect_opencode_models_json() {
     local sync_all="$1"
     load_active_state
