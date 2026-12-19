@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# Lanzador unificado de DeepSeek Harness (Desktop webapp o Web navegador) usando BigMoeOnEdge (CUDA + NVMe).
+# Optimizado para RTX 4060 Ti 8 GiB VRAM + 15 GiB RAM + 16 hilos CPU en perfiles Android y Game Studio.
+
+set -uo pipefail
+
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+export JAVA_HOME="${JAVA_HOME:-$HOME/.local/share/JetBrains/Toolbox/apps/android-studio/jbr}"
+export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$JAVA_HOME/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "$ROOT_DIR/lib/common.sh"
+# shellcheck source=../lib/bmoe.sh
+source "$ROOT_DIR/lib/bmoe.sh"
+# shellcheck source=../lib/dsh.sh
+source "$ROOT_DIR/lib/dsh.sh"
+
+usage_dsh_bmoe() {
+    cat <<'EOF'
+Uso: dsh-bmoe <android|game|cad> [opciones] [-- args_dsh...]
+
+Ejecuta DeepSeek Harness (Desktop webapp o Web navegador) con el motor BigMoeOnEdge
+(CUDA + streaming NVMe lossless) calibrado para RTX 4060 Ti 8 GiB VRAM + 15 GiB RAM.
+
+Perfiles:
+  android               Perfil android-studio (sin visión: RAM 5120..6656 MiB, VRAM headroom 640 MiB; con --vision/--emu: 4608/1280)
+  game                  Perfil game-studio (sin visión: RAM 6144..7680 MiB, VRAM headroom 640 MiB, Godot+Blender)
+  cad                   Perfil cad-studio (sin visión: RAM 6144..7680 MiB, VRAM headroom 640 MiB, FreeCAD 26.3+OrcaSlicer)
+
+Modos de interfaz:
+  --desktop | --webapp  Abre dsh como ventana de escritorio (omarchy-launch-webapp :3080) [defecto]
+  --web                 Abre dsh en el navegador web (xdg-open :3080)
+  --tui                 Ejecuta dsh directamente en la terminal actual
+
+Opciones de modelo y motor:
+  --model NAME          Preset o ruta .gguf (defecto: bmoe-qwen4; otros: bmoe-qwen4-64k, bmoe-qwen4-128k, bmoe-qwen4-256k, bmoe-qwen3.6, bmoe-minicpm5, bmoe-qwen3.8, bmoe-gemma4)
+  --64k | --128k | --256k Atajos de contexto (64K k8v4, 128K k8v4, 256K q4_0; solo texto por defecto, --vision opcional en 64K/128K)
+  --ctx N               Ventana de contexto (defecto: del preset, 131072 en bmoe-qwen4)
+  --cache MODE          Caché KV: k8v4 (defecto) | q8_0 | q4_0 | f16
+  --effort LVL          Razonamiento: off | low (defecto) | high | xhigh
+  --vision              Reactiva mmproj/visión local si el preset la soporta (desactivada por defecto en dsh)
+  --no-vision           Fuerza modo solo texto sin mmproj (defecto)
+  --ram-ceil MiB        Tope RAM del caché de expertos (defecto: 6144 android / 6656 game)
+  --vram-headroom MiB   Margen libre VRAM en GPU (defecto: 1024 android / 768 game)
+  --mtp on|off          Drafting especulativo MTP (defecto: off)
+  --avd NAME            AVD del emulador en perfil android (defecto: medium_phone)
+  --emu                 Arranca el emulador con ventana gráfica en perfil android
+  --headless            Emulador sin ventana en perfil android
+  --no-emu              No arranca el emulador en perfil android (defecto)
+  --dry-run             Muestra el plan de arranque sin lanzar procesos
+  -h, --help            Muestra esta ayuda
+EOF
+}
+
+if [ "$#" -eq 0 ]; then
+    usage_dsh_bmoe
+    exit 0
+fi
+
+target_env=""
+case "$1" in
+    android|game|cad) target_env="$1"; shift ;;
+    -h|--help)        usage_dsh_bmoe; exit 0 ;;
+    *)                err "Primer argumento debe ser 'android', 'game' o 'cad' (recibido: '$1')"; usage_dsh_bmoe; exit 1 ;;
+esac
+
+ui_mode="desktop"
+preset="bmoe-qwen4"
+model_explicit=0
+ctx_ovr=""
+cache_ovr=""
+effort_ovr=""
+vision_mode="no"
+ram_ceil_ovr=""
+vram_headroom_ovr=""
+mtp_ovr="off"
+avd="medium_phone"
+emu_mode="none"
+dry_run=0
+dsh_args=()
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --desktop|--webapp) ui_mode="desktop"; shift ;;
+        --web)              ui_mode="web"; shift ;;
+        --tui)              ui_mode="tui"; shift ;;
+        --model|--preset)   preset="${2:-}"; model_explicit=1; shift 2 ;;
+        --model=*|--preset=*) preset="${1#*=}"; model_explicit=1; shift ;;
+        --qwen3.6)          preset="bmoe-qwen3.6"; model_explicit=1; shift ;;
+        --qwen4)            preset="bmoe-qwen4"; model_explicit=1; shift ;;
+        --qwen4-64k)        preset="bmoe-qwen4-64k"; model_explicit=1; shift ;;
+        --qwen4-128k)       preset="bmoe-qwen4-128k"; model_explicit=1; shift ;;
+        --qwen4-256k)       preset="bmoe-qwen4-256k"; model_explicit=1; shift ;;
+        --qwen4-uncensored|--uncensored) preset="bmoe-qwen4-uncensored"; model_explicit=1; shift ;;
+        --qwen4-uncensored-64k)  preset="bmoe-qwen4-uncensored-64k"; model_explicit=1; shift ;;
+        --qwen4-uncensored-128k) preset="bmoe-qwen4-uncensored-128k"; model_explicit=1; shift ;;
+        --qwen4-uncensored-256k) preset="bmoe-qwen4-uncensored-256k"; model_explicit=1; shift ;;
+        --qwen4-balanced|--balanced) preset="bmoe-qwen4-balanced"; model_explicit=1; shift ;;
+        --qwen4-balanced-64k)  preset="bmoe-qwen4-balanced-64k"; model_explicit=1; shift ;;
+        --qwen4-balanced-128k) preset="bmoe-qwen4-balanced-128k"; model_explicit=1; shift ;;
+        --qwen4-balanced-256k) preset="bmoe-qwen4-balanced-256k"; model_explicit=1; shift ;;
+        --qwen3.5-uncensored|--9b-uncensored) preset="bmoe-qwen3.5-uncensored"; model_explicit=1; shift ;;
+        --qwen3.5-uncensored-64k)  preset="bmoe-qwen3.5-uncensored-64k"; model_explicit=1; shift ;;
+        --qwen3.5-uncensored-128k) preset="bmoe-qwen3.5-uncensored-128k"; model_explicit=1; shift ;;
+        --64k)              ctx_ovr="65536"; cache_ovr="${cache_ovr:-k8v4}"; shift ;;
+        --128k)             ctx_ovr="131072"; cache_ovr="${cache_ovr:-k8v4}"; shift ;;
+        --256k)             ctx_ovr="262144"; cache_ovr="${cache_ovr:-q4_0}"; shift ;;
+        --minicpm5)         preset="bmoe-minicpm5"; model_explicit=1; shift ;;
+        --qwen3.8)          preset="bmoe-qwen3.8"; model_explicit=1; shift ;;
+        --gemma4)           preset="bmoe-gemma4"; model_explicit=1; shift ;;
+        --ctx)              ctx_ovr="${2:-}"; shift 2 ;;
+        --ctx=*)            ctx_ovr="${1#*=}"; shift ;;
+        --cache)            cache_ovr="${2:-}"; shift 2 ;;
+        --cache=*)          cache_ovr="${1#*=}"; shift ;;
+        --effort)           effort_ovr="${2:-}"; shift 2 ;;
+        --effort=*)         effort_ovr="${1#*=}"; shift ;;
+        --vision)           vision_mode="yes"; shift ;;
+        --no-vision)        vision_mode="no"; shift ;;
+        --ram-ceil)         ram_ceil_ovr="${2:-}"; shift 2 ;;
+        --ram-ceil=*)       ram_ceil_ovr="${1#*=}"; shift ;;
+        --vram-headroom)    vram_headroom_ovr="${2:-}"; shift 2 ;;
+        --vram-headroom=*)  vram_headroom_ovr="${1#*=}"; shift ;;
+        --mtp)              mtp_ovr="${2:-off}"; shift 2 ;;
+        --mtp=*)            mtp_ovr="${1#*=}"; shift ;;
+        --avd)              avd="${2:-medium_phone}"; shift 2 ;;
+        --avd=*)            avd="${1#*=}"; shift ;;
+        --emu)              emu_mode="gui"; shift ;;
+        --headless)         emu_mode="headless"; shift ;;
+        --no-emu)           emu_mode="none"; shift ;;
+        --dry-run)          dry_run=1; shift ;;
+        -h|--help)          usage_dsh_bmoe; exit 0 ;;
+        --)                 shift; dsh_args+=("$@"); break ;;
+        *)                  dsh_args+=("$1"); shift ;;
+    esac
+done
+
+# Si el usuario no forzó un modelo y el defecto no está descargado, detecta si existe otro preset bmoe listo.
+if [ "$model_explicit" = "0" ] && ! model_present_llama "Qwen4-35B-A3B-Q4_K_M.gguf"; then
+    for cand_p in bmoe-qwen3.6 bmoe-gemma4 bmoe-qwen3.8; do
+        cand_meta="$(preset_meta "$cand_p" 2>/dev/null || true)"
+        IFS='|' read -r _ cand_ref _ <<<"$cand_meta"
+        if [ -n "$cand_ref" ] && model_present_llama "$cand_ref"; then
+            preset="$cand_p"
+            break
+        fi
+    done
+fi
+
+spec="$(resolve_model_spec "$preset" bmoe)" || {
+    err "Modelo/preset BigMoeOnEdge desconocido o no encontrado: '$preset'"
+    exit 1
+}
+IFS='|' read -r be mref spec_ctx spec_cache spec_vis _ _ _ _ _ _ _ _ <<<"$spec"
+
+ctx="${ctx_ovr:-$spec_ctx}"
+cache="${cache_ovr:-$spec_cache}"
+effort="${effort_ovr:-$DEFAULT_EFFORT}"
+effective_vision="no"
+if [ "$vision_mode" = "yes" ] && [ "$spec_vis" = "yes" ] && [ "${ctx:-0}" -lt 262144 ] && [ "$preset" != "bmoe-qwen4-256k" ] && [ "$preset" != "bmoe-qwen4-uncensored-256k" ] && [ "$preset" != "bmoe-qwen4-balanced-256k" ]; then
+    effective_vision="yes"
+fi
+
+if [ "$target_env" = "android" ]; then
+    profile="android-studio"
+    if [ "$effective_vision" = "yes" ] || [ "$emu_mode" = "gui" ]; then
+        ram_floor="4608"
+        ram_ceil="${ram_ceil_ovr:-4608}"
+        vram_headroom="${vram_headroom_ovr:-1280}"
+    else
+        ram_floor="5120"
+        ram_ceil="${ram_ceil_ovr:-6656}"
+        vram_headroom="${vram_headroom_ovr:-640}"
+    fi
+    work_dir=""
+elif [ "$target_env" = "cad" ]; then
+    profile="cad-studio"
+    if [ "$effective_vision" = "yes" ]; then
+        ram_floor="4608"
+        ram_ceil="${ram_ceil_ovr:-4608}"
+        vram_headroom="${vram_headroom_ovr:-1280}"
+    else
+        ram_floor="6144"
+        ram_ceil="${ram_ceil_ovr:-7680}"
+        vram_headroom="${vram_headroom_ovr:-640}"
+    fi
+    emu_mode="none"
+    work_dir="${CAD_PROJECT_ROOT:-$HOME/develop/cadStudio}"
+else
+    profile="game-studio"
+    if [ "$effective_vision" = "yes" ]; then
+        ram_floor="4608"
+        ram_ceil="${ram_ceil_ovr:-4608}"
+        vram_headroom="${vram_headroom_ovr:-1280}"
+    else
+        ram_floor="6144"
+        ram_ceil="${ram_ceil_ovr:-7680}"
+        vram_headroom="${vram_headroom_ovr:-640}"
+    fi
+    emu_mode="none"
+    work_dir="${GAME_PROJECT_ROOT:-$HOME/develop/gameAutomatize}"
+fi
+
+load_active_state
+needs_start=0
+if ! server_up "$HOST" "$PORT" \
+    || [ "${ACTIVE_BACKEND:-}" != "bmoe" ] \
+    || [ "${ACTIVE_MODEL:-}" != "$mref" ] \
+    || [ "${ACTIVE_CTX:-0}" != "$ctx" ] \
+    || [ "${ACTIVE_CACHE:-}" != "$cache" ] \
+    || { [ -n "${ACTIVE_VISION:-}" ] && [ "${ACTIVE_VISION}" != "$effective_vision" ]; } \
+    || { [ -n "$effort_ovr" ] && [ "${ACTIVE_EFFORT:-}" != "$effort_ovr" ]; }; then
+    needs_start=1
+fi
+
+_notify() {
+    local urgency="${1:-normal}" title="$2" body="$3"
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u "$urgency" "$title" "$body" 2>/dev/null || true
+    fi
+}
+
+if [ "$dry_run" = "1" ]; then
+    cuda_st="no"
+    bmoe_cuda_installed && cuda_st="yes"
+    model_ready="no"
+    model_present_llama "$mref" && model_ready="yes"
+    echo "target=$target_env profile=$profile ui_mode=$ui_mode engine=bmoe preset=$preset model=$mref model_ready=$model_ready ctx=$ctx cache=$cache effort=$effort vision=$effective_vision mtp=$mtp_ovr ram_floor_mb=$ram_floor ram_ceil_mb=$ram_ceil vram_headroom_mb=$vram_headroom cuda=$cuda_st emu_mode=$emu_mode needs_start=$needs_start"
+    exit 0
+fi
+
+mkdir -p "$HOME/.local/share/dsh"
+launcher_log="$HOME/.local/share/dsh/bmoe-launcher.log"
+
+if [ "$needs_start" = "1" ]; then
+    # Si el modelo GGUF aún no está descargado, en modo gráfico abre terminal para descargarlo con progreso visible.
+    if ! model_present_llama "$mref"; then
+        if [ ! -t 1 ] && { [ "$ui_mode" = "desktop" ] || [ "$ui_mode" = "web" ]; }; then
+            _notify normal "BigMoeOnEdge" "Falta el modelo $mref. Abriendo terminal para descargarlo automáticamente..."
+            if command -v xdg-terminal-exec >/dev/null 2>&1; then
+                exec xdg-terminal-exec bash -lc "\"$SCRIPT_DIR/asistenteiacode\" pull-bmoe \"$preset\" && exec \"$SCRIPT_DIR/dsh-bmoe\" \"$target_env\" \"--$ui_mode\" --model \"$preset\" --ctx \"$ctx\" --cache \"$cache\" --effort \"$effort\"; echo; read -rp 'Pulsa Enter para cerrar...'"
+            fi
+            _notify critical "BigMoeOnEdge: falta modelo GGUF" "Descárgalo primero con:\nasistenteiacode pull-bmoe $preset"
+            exit 1
+        fi
+        err "Falta el modelo GGUF '$mref'. Descárgalo primero con: asistenteiacode pull-bmoe $preset"
+        exit 1
+    fi
+
+    bmoe_vis="off"
+    vis_flag="--no-vision"
+    dsh_vis_env="0"
+    if [ "$effective_vision" = "yes" ]; then
+        bmoe_vis="auto"
+        vis_flag="--vision"
+        dsh_vis_env="1"
+    fi
+    [ ! -t 1 ] && _notify normal "BigMoeOnEdge" "Arrancando $preset (CUDA+NVMe $((ctx / 1024))K) para $profile..."
+    if ! ASISTENTEIACODE_BMOE_VISION="$bmoe_vis" \
+         ASISTENTEIACODE_DSH_VISION="$dsh_vis_env" \
+         ASISTENTEIACODE_BMOE_CACHE_FLOOR_MB="$ram_floor" \
+         ASISTENTEIACODE_BMOE_CACHE_CEIL_MB="$ram_ceil" \
+         ASISTENTEIACODE_BMOE_DEVICE_HEADROOM_MB="$vram_headroom" \
+         ASISTENTEIACODE_BMOE_IMAGE_MAX_TOKENS="${ASISTENTEIACODE_BMOE_IMAGE_MAX_TOKENS:-512}" \
+             "$SCRIPT_DIR/asistenteiacode" start "$preset" \
+                 --engine bmoe \
+                 --ctx "$ctx" \
+                 --cache "$cache" \
+                 --effort "$effort" \
+                 --mtp "$mtp_ovr" \
+                 "$vis_flag" \
+                 --dsh >> "$launcher_log" 2>&1; then
+        err_tail="$(tail -n 6 "$launcher_log" 2>/dev/null | tr '\n' ' ' | cut -c1-220)"
+        [ ! -t 1 ] && _notify critical "BigMoeOnEdge: error al arrancar" "${err_tail:-Revisa $launcher_log}"
+        err "Error arrancando BigMoeOnEdge. Revisa $launcher_log"
+        exit 1
+    fi
+else
+    if [ "$effective_vision" = "yes" ]; then
+        "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet --vision || exit 1
+    else
+        "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet --no-vision || exit 1
+    fi
+fi
+
+if [ "$target_env" = "android" ] && [ "$emu_mode" != "none" ]; then
+    if ! command -v adb >/dev/null 2>&1 || ! adb devices 2>/dev/null | grep -qE $'\tdevice$'; then
+        if [ "$emu_mode" = "headless" ]; then
+            android emulator start --headless "$avd" || exit 1
+        else
+            QT_QPA_PLATFORM=xcb android emulator start "$avd" || exit 1
+        fi
+    fi
+fi
+
+if [ -n "$work_dir" ] && [ -d "$work_dir" ]; then
+    cd "$work_dir"
+fi
+
+dsh_bin="${ASISTENTEIACODE_DSH_BIN:-dsh}"
+if [ "$ui_mode" = "desktop" ] || [ "$ui_mode" = "web" ]; then
+    mkdir -p "$HOME/.local/share/dsh"
+    dsh_log="$HOME/.local/share/dsh/${profile}.log"
+    if ! ss -ltn 2>/dev/null | grep -q ':3080 ' \
+        && ! pgrep -f "dsh.*--profile ${profile}" >/dev/null 2>&1; then
+        : > "$dsh_log"
+        setsid "$dsh_bin" --profile "$profile" --no-open "${dsh_args[@]}" >> "$dsh_log" 2>&1 </dev/null &
+    fi
+    dsh_url=""
+    i=0
+    while [ "$i" -lt 30 ]; do
+        dsh_url="$(grep -oE 'http://127\.0\.0\.1:3080/\?token=[^[:space:]]+' "$dsh_log" 2>/dev/null | tail -n 1 || true)"
+        [ -n "$dsh_url" ] && curl -sfL --max-time 1 "$dsh_url" >/dev/null 2>&1 && break
+        sleep 0.5
+        i=$((i + 1))
+    done
+    [ -n "$dsh_url" ] || dsh_url="http://127.0.0.1:3080"
+
+    if [ "$ui_mode" = "desktop" ] && command -v omarchy-launch-webapp >/dev/null 2>&1; then
+        exec omarchy-launch-webapp "$dsh_url"
+    else
+        echo "dsh (${profile}, BigMoeOnEdge): $dsh_url"
+        exec xdg-open "$dsh_url"
+    fi
+fi
+
+exec "$dsh_bin" --profile "$profile" "${dsh_args[@]}"

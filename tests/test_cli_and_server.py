@@ -149,34 +149,80 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
 def test_write_tabby_config_qwen4_hybrid_and_efforts(tmp_path):
     env = _isolated_env(tmp_path)
     state_dir = Path(env["ASISTENTEIACODE_STATE_DIR"])
+    disk_dir = tmp_path / "kv_disk"
+    env["ASISTENTEIACODE_TABBY_DISK_CACHE_DIR"] = str(disk_dir)
     script = f"""
     source "{ROOT}/lib/common.sh"
     source "{ROOT}/lib/tabby.sh"
-    write_tabby_config "Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" "127.0.0.1" "5050" "8192" "Q4" "no" "qwen3_coder" "low" "176" "8" "1" "384"
+    write_tabby_config "Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" "127.0.0.1" "5050" "65536" "6,4" "yes" "qwen3_coder" "low" "196" "8" "1" "768"
     """
     res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
     assert res.returncode == 0
     yml = (state_dir / "tabby-coding.yml").read_text(encoding="utf-8")
     assert "port: 5050" in yml
     assert "model_name: Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" in yml
-    assert "cache_mode: Q4" in yml
+    assert 'cache_mode: "6,4"' in yml
+    assert "chunk_size: 1024" in yml
     assert "ngram_ram: false" in yml
+    assert "embed_stream_from_disk: true" in yml
+    assert "vision: true" in yml
+    assert "vision_offload: true" in yml
     assert "max_batch_size: 1" in yml
-    assert "autosplit_reserve: [384]" in yml
-    assert "cpu_moe_split_experts: 176" in yml
+    assert "autosplit_reserve: [768]" in yml
+    assert "cpu_moe_split_experts: 196" in yml
     assert "cpu_moe_threads: 8" in yml
     assert "cpu_moe_pinned_arena: false" in yml
     assert "tool_format: qwen3_coder" in yml
     assert "reasoning_effort: low" in yml
     assert "reasoning_budget_tokens: 1024" in yml
-    assert "recurrent_checkpoint_interval_pp: 2048" in yml
-    assert "sysmem_recurrent_cache: 1024" in yml
-    assert "sysmem_kv_cache: 512" in yml
+    assert "recurrent_checkpoint_interval_pp: 8192" in yml
+    assert "sysmem_recurrent_cache: 256" in yml
+    assert "sysmem_kv_cache: 256" in yml
+    assert f"disk_cache_dir: {disk_dir}" in yml
+    assert "disk_cache_size: 20480" in yml
+    assert "disk_cache_flush_on_idle: true" in yml
+    assert "sysmem_multimodal_cache: 64" in yml
     assert "enable_thinking" not in yml
+
+    # Verificar preset extremo 256K: chunk_size=512, ckpt_pp=32768, vision=false.
+    script_256 = f"""
+    source "{ROOT}/lib/common.sh"
+    source "{ROOT}/lib/tabby.sh"
+    write_tabby_config "Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" "127.0.0.1" "5050" "262144" "4,2" "no" "qwen3_coder" "low" "226" "8" "1" "768"
+    """
+    subprocess.run(["bash", "-c", script_256], env=env, capture_output=True, text=True, check=True)
+    yml_256 = (state_dir / "tabby-coding.yml").read_text(encoding="utf-8")
+    assert 'cache_mode: "4,2"' in yml_256
+    assert "chunk_size: 512" in yml_256
+    assert "recurrent_checkpoint_interval_pp: 32768" in yml_256
+    assert "vision: false" in yml_256
+    assert "cpu_moe_split_experts: 226" in yml_256
+    assert "sysmem_recurrent_cache: 512" in yml_256
+    assert "sysmem_kv_cache: 512" in yml_256
+    assert "sysmem_multimodal_cache" not in yml_256
+
+    # Verificar modo sin visión optimizado en 64K/128K: chunk_size=2048, sysmem=512/512, sin multimodal cache.
+    script_novis = f"""
+    source "{ROOT}/lib/common.sh"
+    source "{ROOT}/lib/tabby.sh"
+    write_tabby_config "Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" "127.0.0.1" "5050" "131072" "6,4" "no" "qwen3_coder" "low" "202" "8" "1" "512"
+    """
+    subprocess.run(["bash", "-c", script_novis], env=env, capture_output=True, text=True, check=True)
+    yml_nv = (state_dir / "tabby-coding.yml").read_text(encoding="utf-8")
+    assert 'cache_mode: "6,4"' in yml_nv
+    assert "chunk_size: 2048" in yml_nv
+    assert "autosplit_reserve: [512]" in yml_nv
+    assert "cpu_moe_split_experts: 202" in yml_nv
+    assert "sysmem_recurrent_cache: 512" in yml_nv
+    assert "sysmem_kv_cache: 512" in yml_nv
+    assert "vision: false" in yml_nv
+    assert "sysmem_multimodal_cache" not in yml_nv
 
 
 def test_write_tabby_config_qwen35_effort_off(tmp_path):
     env = _isolated_env(tmp_path)
+    env["ASISTENTEIACODE_TABBY_DISK_CACHE_DIR"] = ""
+    env["ASISTENTEIACODE_TABBY_SYSMEM_KV_MB"] = "0"
     state_dir = Path(env["ASISTENTEIACODE_STATE_DIR"])
     script = f"""
     source "{ROOT}/lib/common.sh"
@@ -188,7 +234,9 @@ def test_write_tabby_config_qwen35_effort_off(tmp_path):
     assert "enable_thinking: false" in yml
     assert "tool_format: qwen3_5" in yml
     assert "reasoning_budget_tokens" not in yml
-    assert "sysmem_kv_cache: 512" in yml
+    assert "sysmem_kv_cache: 0" in yml
+    assert "disk_cache_dir" not in yml
+    assert "embed_stream_from_disk" not in yml
     assert "cpu_moe_split_experts" not in yml
 
 
@@ -904,7 +952,7 @@ def test_opencode_tabby_shortcut_and_desktop_wrappers(tmp_path):
 
     r_dry = subprocess.run([tabby_wrap, "--dry-run"], env=env, capture_output=True, text=True, check=True)
     out = r_dry.stdout.strip()
-    assert "preset=qwen4 backend=tabby ctx=32768 cache=Q8 effort=low budget=1024" in out
+    assert "preset=qwen4 backend=tabby ctx=65536 cache=6,4 effort=low budget=1024" in out
     assert "mode=mini" in out
     assert "model=asistenteiacode/Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" in out
 
@@ -967,8 +1015,8 @@ def test_opencode_tabby_shortcut_and_desktop_wrappers(tmp_path):
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / "active.env").write_text(
             "ACTIVE_BACKEND=tabby\nACTIVE_MODEL=Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8\nACTIVE_PRESET=qwen4\n"
-            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=32768\nACTIVE_EFFORT=low\n"
-            "ACTIVE_TOOLS=true\nACTIVE_CACHE=Q8\nACTIVE_CPU_MOE_SPLIT=176\nACTIVE_LITERT_BACKEND=gpu\n"
+            f"ACTIVE_HOST=127.0.0.1\nACTIVE_PORT={port}\nACTIVE_CTX=65536\nACTIVE_EFFORT=low\n"
+            "ACTIVE_TOOLS=true\nACTIVE_CACHE=6,4\nACTIVE_CPU_MOE_SPLIT=196\nACTIVE_LITERT_BACKEND=gpu\n"
             "ACTIVE_SERVED_MODEL=Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8\nACTIVE_MTP=off\n",
             encoding="utf-8",
         )
@@ -1012,13 +1060,49 @@ def test_dsh_sync_and_dsh_android_launcher(tmp_path):
 
     r_dry = subprocess.run([launcher, "--dry-run"], env=env, capture_output=True, text=True, check=True)
     out = r_dry.stdout.strip()
-    assert "preset=strata-qwen4" in out
-    assert "ctx=131072" in out
-    assert "ram_keep=5.0" in out
-    assert "vram_reserve=1024" in out
-    assert "dsh_model=qwen4-35b-a3b-compact" in out
-    assert "emu_mode=gui" in out
+    assert "preset=qwen4" in out
+    assert "backend=tabby" in out
+    assert "ctx=65536" in out
+    assert "cache=6,4" in out
+    assert "dsh_model=Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" in out
+    assert "vision=no" in out
+    assert "emu_mode=none" in out
     assert "profile=android-studio" in out
+
+    r_vis = subprocess.run([launcher, "--vision", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "vision=yes" in r_vis.stdout
+
+    r_256_vis = subprocess.run([launcher, "--256k", "--vision", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "vision=no" in r_256_vis.stdout
+
+    r_emu = subprocess.run([launcher, "--emu", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "emu_mode=gui" in r_emu.stdout
+
+    r_128 = subprocess.run([launcher, "--128k", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=qwen4-128k" in r_128.stdout
+    assert "ctx=131072" in r_128.stdout
+    assert "cache=6,4" in r_128.stdout
+
+    r_128_vis = subprocess.run([launcher, "--128k", "--vision", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "cache=Q4" in r_128_vis.stdout
+    assert "vision=yes" in r_128_vis.stdout
+
+    r_256 = subprocess.run([launcher, "--256k", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=qwen4-256k" in r_256.stdout
+    assert "ctx=262144" in r_256.stdout
+    assert "cache=4,2" in r_256.stdout
+
+    r_str = subprocess.run([launcher, "--strata", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    out_s = r_str.stdout.strip()
+    assert "preset=strata-qwen4" in out_s
+    assert "ctx=131072" in out_s
+    assert "ram_keep=3.5" in out_s
+    assert "vram_reserve=512" in out_s
+    assert "dsh_model=qwen4-35b-a3b-compact" in out_s
+
+    r_str_vis = subprocess.run([launcher, "--strata", "--vision", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "ram_keep=5.0" in r_str_vis.stdout
+    assert "vram_reserve=1024" in r_str_vis.stdout
 
     r_tab = subprocess.run([launcher, "--tabby", "--headless", "--webapp", "--dry-run"], env=env, capture_output=True, text=True, check=True)
     out_t = r_tab.stdout.strip()
@@ -1026,6 +1110,10 @@ def test_dsh_sync_and_dsh_android_launcher(tmp_path):
     assert "dsh_model=Qwen3.5-9B-exl3-3.00bpw" in out_t
     assert "emu_mode=headless" in out_t
     assert "webapp=1" in out_t
+
+    r_tab_q4 = subprocess.run([launcher, "--tabby-qwen4", "--webapp", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=qwen4" in r_tab_q4.stdout
+    assert "dsh_model=Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" in r_tab_q4.stdout
 
     state_dir = Path(env["ASISTENTEIACODE_STATE_DIR"])
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -1041,7 +1129,214 @@ def test_dsh_sync_and_dsh_android_launcher(tmp_path):
     import yaml
     synced = yaml.safe_load(dsh_cfg.read_text(encoding="utf-8"))
     assert synced["agent-default-model"]["model"] == "qwen4-35b-a3b-compact"
-    m_entry = next(m for m in synced["llm-pi-ai"]["providers"]["asistenteiacode"]["models"] if m["id"] == "qwen4-35b-a3b-compact")
+    all_models = synced["llm-pi-ai"]["providers"]["asistenteiacode"]["models"]
+    assert all(m["input"] == ["text"] for m in all_models)
+    m_entry = next(m for m in all_models if m["id"] == "qwen4-35b-a3b-compact")
     assert m_entry["contextWindow"] == 131072
     assert m_entry["maxTokens"] == 16384
+    assert m_entry["input"] == ["text"]
     assert m_entry["reasoningEfforts"]["off"] == "off"
+
+    # Opt-in explícito con --vision vuelve a habilitar entrada de imagen para presets con visión.
+    subprocess.run([cli, "dsh", "sync", "--vision"], env=env, capture_output=True, text=True, check=True)
+    synced_vis = yaml.safe_load(dsh_cfg.read_text(encoding="utf-8"))
+    m_entry_vis = next(m for m in synced_vis["llm-pi-ai"]["providers"]["asistenteiacode"]["models"] if m["id"] == "qwen4-35b-a3b-compact")
+    assert m_entry_vis["input"] == ["text", "image"]
+
+
+def test_bmoe_presets_and_dsh_launchers(tmp_path):
+    env = _isolated_env(tmp_path)
+    dsh_cfg = tmp_path / "dsh_settings.yaml"
+    env["ASISTENTEIACODE_DSH_SETTINGS"] = str(dsh_cfg)
+    bmoe_models = tmp_path / "bmoe_models"
+    bmoe_models.mkdir(parents=True, exist_ok=True)
+    env["ASISTENTEIACODE_BMOE_MODELS_DIR"] = str(bmoe_models)
+
+    cli = str(ROOT / "bin" / "asistenteiacode")
+    dsh_bmoe = str(ROOT / "bin" / "dsh-bmoe")
+    dsh_android = str(ROOT / "bin" / "dsh-android")
+
+    # 1. Presets bmoe listados en models.
+    r_models = subprocess.run([cli, "models"], env=env, capture_output=True, text=True, check=True)
+    assert "bmoe-minicpm5" in r_models.stdout
+    assert "bmoe-qwen3.6" in r_models.stdout
+    assert "bmoe-qwen4" in r_models.stdout
+    assert "bmoe-qwen3.8" in r_models.stdout
+    assert "bmoe-gemma4" in r_models.stdout
+
+    # 2. dsh-bmoe android (desktop y web) y game (desktop y web).
+    r_and_desk = subprocess.run([dsh_bmoe, "android", "--desktop", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    out = r_and_desk.stdout.strip()
+    assert "target=android" in out
+    assert "profile=android-studio" in out
+    assert "ui_mode=desktop" in out
+    assert "engine=bmoe" in out
+    assert "preset=bmoe-qwen4" in out
+    assert "ctx=131072" in out
+    assert "cache=k8v4" in out
+    assert "ram_floor_mb=5120" in out
+    assert "ram_ceil_mb=6656" in out
+    assert "vram_headroom_mb=640" in out
+    assert "vision=no" in out
+    assert "emu_mode=none" in out
+
+    r_and_vis = subprocess.run([dsh_bmoe, "android", "--desktop", "--vision", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "vision=yes" in r_and_vis.stdout
+    assert "ram_floor_mb=4608" in r_and_vis.stdout
+    assert "ram_ceil_mb=4608" in r_and_vis.stdout
+    assert "vram_headroom_mb=1280" in r_and_vis.stdout
+
+    r_and_emu = subprocess.run([dsh_bmoe, "android", "--desktop", "--emu", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "emu_mode=gui" in r_and_emu.stdout
+    assert "ram_ceil_mb=4608" in r_and_emu.stdout
+    assert "vram_headroom_mb=1280" in r_and_emu.stdout
+
+    r_and_web = subprocess.run([dsh_bmoe, "android", "--web", "--qwen3.6", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "ui_mode=web" in r_and_web.stdout
+    assert "preset=bmoe-qwen3.6" in r_and_web.stdout
+
+    r_game_desk = subprocess.run([dsh_bmoe, "game", "--desktop", "--qwen3.8", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    g_out = r_game_desk.stdout.strip()
+    assert "target=game" in g_out
+    assert "profile=game-studio" in g_out
+    assert "ui_mode=desktop" in g_out
+    assert "preset=bmoe-qwen3.8" in g_out
+    assert "ram_floor_mb=6144" in g_out
+    assert "ram_ceil_mb=7680" in g_out
+    assert "vram_headroom_mb=640" in g_out
+    assert "emu_mode=none" in g_out
+
+    r_mc_and = subprocess.run([dsh_bmoe, "android", "--desktop", "--minicpm5", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-minicpm5" in r_mc_and.stdout
+    assert "model=MiniCPM5-15B-A2.5B-Q4_K_M.gguf" in r_mc_and.stdout
+
+    r_and_flag = subprocess.run([dsh_android, "--bmoe", "--web", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-qwen4" in r_and_flag.stdout
+    assert "backend=bmoe" in r_and_flag.stdout
+    assert "web=1" in r_and_flag.stdout
+
+    r_and_b64 = subprocess.run([dsh_android, "--bmoe-qwen4-64k", "--webapp", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-qwen4-64k" in r_and_b64.stdout and "ctx=65536" in r_and_b64.stdout and "cache=k8v4" in r_and_b64.stdout and "emu_mode=none" in r_and_b64.stdout
+
+    r_and_b128 = subprocess.run([dsh_android, "--bmoe-qwen4-128k", "--webapp", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-qwen4-128k" in r_and_b128.stdout and "ctx=131072" in r_and_b128.stdout and "cache=k8v4" in r_and_b128.stdout
+
+    r_and_b256 = subprocess.run([dsh_android, "--bmoe-qwen4-256k", "--webapp", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-qwen4-256k" in r_and_b256.stdout and "ctx=262144" in r_and_b256.stdout and "cache=q4_0" in r_and_b256.stdout
+
+    r_bmoe_64 = subprocess.run([dsh_bmoe, "game", "--qwen4-64k", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "ctx=65536" in r_bmoe_64.stdout and "cache=k8v4" in r_bmoe_64.stdout and "vision=no" in r_bmoe_64.stdout
+    r_bmoe_256 = subprocess.run([dsh_bmoe, "game", "--qwen4-256k", "--vision", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "ctx=262144" in r_bmoe_256.stdout and "cache=q4_0" in r_bmoe_256.stdout and "vision=no" in r_bmoe_256.stdout
+
+    # 3. dsh sync mantiene todos los modelos locales solo texto por defecto incluso si existe mmproj;
+    #    --vision reactiva la entrada de imagen para presets con soporte de visión.
+    (bmoe_models / "Qwen3.6-35B-A3B-Q4_K_M.gguf").write_bytes(b"GGUF" + b"\x00" * 64)
+    (bmoe_models / "mmproj-Qwen3.6-35B-A3B-BF16.gguf").write_bytes(b"GGUF" + b"\x00" * 64)
+    state_dir = Path(env["ASISTENTEIACODE_STATE_DIR"])
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "active.env").write_text(
+        "ACTIVE_BACKEND=bmoe\nACTIVE_MODEL=Qwen3.6-35B-A3B-Q4_K_M.gguf\nACTIVE_PRESET=bmoe-qwen3.6\n"
+        "ACTIVE_HOST=127.0.0.1\nACTIVE_PORT=5050\nACTIVE_CTX=131072\nACTIVE_EFFORT=low\n"
+        "ACTIVE_SERVED_MODEL=Qwen3.6-35B-A3B-Q4_K_M.gguf\n",
+        encoding="utf-8",
+    )
+    subprocess.run([cli, "dsh", "sync"], env=env, capture_output=True, text=True, check=True)
+    import yaml
+    synced = yaml.safe_load(dsh_cfg.read_text(encoding="utf-8"))
+    assert synced["agent-default-model"]["model"] == "Qwen3.6-35B-A3B-Q4_K_M.gguf"
+    all_bmoe_models = synced["llm-pi-ai"]["providers"]["asistenteiacode"]["models"]
+    model_ids = [m["id"] for m in all_bmoe_models]
+    assert model_ids == [
+        "Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8",
+        "Qwen4-35B-A3B-Q4_K_M.gguf",
+        "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+        "Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced-Q4_K_P.gguf",
+        "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+        "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+    ]
+    assert all(m["input"] == ["text"] for m in all_bmoe_models)
+    m_entry = next(m for m in all_bmoe_models if m["id"] == "Qwen3.6-35B-A3B-Q4_K_M.gguf")
+    assert m_entry["input"] == ["text"]
+    assert m_entry["contextWindow"] == 131072
+    assert m_entry["maxTokens"] == 16384
+
+    subprocess.run([cli, "dsh", "sync", "--vision"], env=env, capture_output=True, text=True, check=True)
+    synced_v = yaml.safe_load(dsh_cfg.read_text(encoding="utf-8"))
+    m_entry_v = next(m for m in synced_v["llm-pi-ai"]["providers"]["asistenteiacode"]["models"] if m["id"] == "Qwen3.6-35B-A3B-Q4_K_M.gguf")
+    assert m_entry_v["input"] == ["text", "image"]
+
+    # 3b. bmoe-qwen4-256k mantiene solo texto incluso si se pasa --vision.
+    (bmoe_models / "Qwen4-35B-A3B-Q4_K_M.gguf").write_bytes(b"GGUF" + b"\x00" * 64)
+    (bmoe_models / "mmproj-Qwen4-35B-A3B-BF16.gguf").write_bytes(b"GGUF" + b"\x00" * 64)
+    (state_dir / "active.env").write_text(
+        "ACTIVE_BACKEND=bmoe\nACTIVE_MODEL=Qwen4-35B-A3B-Q4_K_M.gguf\nACTIVE_PRESET=bmoe-qwen4-256k\n"
+        "ACTIVE_HOST=127.0.0.1\nACTIVE_PORT=5050\nACTIVE_CTX=262144\nACTIVE_EFFORT=low\n"
+        "ACTIVE_SERVED_MODEL=Qwen4-35B-A3B-Q4_K_M.gguf\n",
+        encoding="utf-8",
+    )
+    subprocess.run([cli, "dsh", "sync", "--vision"], env=env, capture_output=True, text=True, check=True)
+    synced_256 = yaml.safe_load(dsh_cfg.read_text(encoding="utf-8"))
+    q4_256_entry = next(m for m in synced_256["llm-pi-ai"]["providers"]["asistenteiacode"]["models"] if m["id"] == "Qwen4-35B-A3B-Q4_K_M.gguf")
+    assert q4_256_entry["input"] == ["text"]
+    assert q4_256_entry["contextWindow"] == 262144
+
+    # 4. MiniCPM5 acota maxTokens a 6144 para evitar sobrepensamiento infinito en dsh.
+    (bmoe_models / "MiniCPM5-15B-A2.5B-Q4_K_M.gguf").write_bytes(b"GGUF" + b"\x00" * 64)
+    (state_dir / "active.env").write_text(
+        "ACTIVE_BACKEND=bmoe\nACTIVE_MODEL=MiniCPM5-15B-A2.5B-Q4_K_M.gguf\nACTIVE_PRESET=bmoe-minicpm5\n"
+        "ACTIVE_HOST=127.0.0.1\nACTIVE_PORT=5050\nACTIVE_CTX=131072\nACTIVE_EFFORT=low\n"
+        "ACTIVE_SERVED_MODEL=MiniCPM5-15B-A2.5B-Q4_K_M.gguf\n",
+        encoding="utf-8",
+    )
+    subprocess.run([cli, "dsh", "sync"], env=env, capture_output=True, text=True, check=True)
+    synced2 = yaml.safe_load(dsh_cfg.read_text(encoding="utf-8"))
+    mc_entry = next(m for m in synced2["llm-pi-ai"]["providers"]["asistenteiacode"]["models"] if m["id"] == "MiniCPM5-15B-A2.5B-Q4_K_M.gguf")
+    assert mc_entry["maxTokens"] == 6144
+
+    # 5. Lanzador dedicado dsh-uncensored (64K/128K/256K, Qwen3.5 9B rápido y perfiles web/game/cad/android).
+    dsh_unc = str(ROOT / "bin" / "dsh-uncensored")
+    r_u = subprocess.run([dsh_unc, "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "profile=web" in r_u.stdout and "preset=bmoe-qwen4-uncensored-128k" in r_u.stdout and "vision=no" in r_u.stdout
+    assert "ram_floor_mb=6144" in r_u.stdout and "ram_ceil_mb=7680" in r_u.stdout and "vram_headroom_mb=640" in r_u.stdout
+    r_u64 = subprocess.run([dsh_unc, "--64k", "--game", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "profile=game-studio" in r_u64.stdout and "ctx=65536" in r_u64.stdout
+    r_u256 = subprocess.run([dsh_unc, "--256k", "--vision", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "ctx=262144" in r_u256.stdout and "vision=no" in r_u256.stdout
+    r_ufast = subprocess.run([dsh_unc, "--fast", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-qwen3.5-uncensored-64k" in r_ufast.stdout and "ctx=65536" in r_ufast.stdout and "vision=no" in r_ufast.stdout
+    r_u9b128 = subprocess.run([dsh_unc, "--qwen3.5", "--128k", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-qwen3.5-uncensored-128k" in r_u9b128.stdout and "ctx=131072" in r_u9b128.stdout
+    r_bmoe_u9 = subprocess.run([dsh_bmoe, "android", "--qwen3.5-uncensored", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-qwen3.5-uncensored" in r_bmoe_u9.stdout
+    r_ubal = subprocess.run([dsh_unc, "--balanced", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-qwen4-balanced-128k" in r_ubal.stdout and "ctx=131072" in r_ubal.stdout and "vision=no" in r_ubal.stdout
+    r_ubal64 = subprocess.run([dsh_unc, "--qwen4-balanced", "--64k", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-qwen4-balanced-64k" in r_ubal64.stdout and "ctx=65536" in r_ubal64.stdout
+    r_bmoe_bal = subprocess.run([dsh_bmoe, "android", "--qwen4-balanced", "--dry-run"], env=env, capture_output=True, text=True, check=True)
+    assert "preset=bmoe-qwen4-balanced" in r_bmoe_bal.stdout
+
+    # 6. Sincronización dsh para Qwen3.5-9B Uncensored Aggressive (curado 100% VRAM) y Qwen4 Balanced Q4_K_P.
+    (bmoe_models / "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf").write_bytes(b"GGUF" + b"\x00" * 64)
+    (bmoe_models / "mmproj-Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-BF16.gguf").write_bytes(b"GGUF" + b"\x00" * 64)
+    (state_dir / "active.env").write_text(
+        "ACTIVE_BACKEND=bmoe\nACTIVE_MODEL=Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf\nACTIVE_PRESET=bmoe-qwen3.5-uncensored-64k\n"
+        "ACTIVE_HOST=127.0.0.1\nACTIVE_PORT=5050\nACTIVE_CTX=65536\nACTIVE_EFFORT=low\n"
+        "ACTIVE_SERVED_MODEL=Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf\n",
+        encoding="utf-8",
+    )
+    subprocess.run([cli, "dsh", "sync"], env=env, capture_output=True, text=True, check=True)
+    synced3 = yaml.safe_load(dsh_cfg.read_text(encoding="utf-8"))
+    q35u_entry = next(m for m in synced3["llm-pi-ai"]["providers"]["asistenteiacode"]["models"] if m["id"] == "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf")
+    assert q35u_entry["contextWindow"] == 65536
+    assert q35u_entry["input"] == ["text"]
+    assert "100% VRAM" in q35u_entry["name"]
+
+    # 7. Comando resumen ia-help (todas las secciones y filtro por sección).
+    ia_help = str(ROOT / "bin" / "ia-help")
+    r_help = subprocess.run([ia_help], env=env, capture_output=True, text=True, check=True)
+    for expected in ("dsh-uncensored --balanced", "dsh-uncensored --fast", "dsh-bmoe", "asistenteiacode status", "opencode-strata"):
+        assert expected in r_help.stdout
+    r_help_sec = subprocess.run([ia_help, "uncensored"], env=env, capture_output=True, text=True, check=True)
+    assert "dsh-uncensored --balanced" in r_help_sec.stdout
+    assert "opencode-strata" not in r_help_sec.stdout

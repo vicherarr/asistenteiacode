@@ -16,6 +16,8 @@ source "$ROOT_DIR/lib/litert.sh"
 source "$ROOT_DIR/lib/llama.sh"
 # shellcheck source=../lib/strata.sh
 source "$ROOT_DIR/lib/strata.sh"
+# shellcheck source=../lib/bmoe.sh
+source "$ROOT_DIR/lib/bmoe.sh"
 # shellcheck source=../lib/opencode.sh
 source "$ROOT_DIR/lib/opencode.sh"
 # shellcheck source=../lib/dsh.sh
@@ -43,20 +45,25 @@ Uso:
   asistenteiacode bench [preset1 preset2 ...] [--ctx N] [--effort LVL] [--recall-tokens N] [--agentic] [--budget N]
   asistenteiacode install-llama [--backend cuda|vulkan|cpu] [--cuda 13.5|12.8] [--tag latest|bXXXX]
   asistenteiacode install-strata
+  asistenteiacode install-bmoe [--cuda|--no-cuda] [--tag latest|vX.Y.Z]
   asistenteiacode pull <repo_hf> [rama_bpw]
   asistenteiacode pull-gguf <repo_hf> [cuantizacion]
+  asistenteiacode pull-bmoe [bmoe-qwen4|bmoe-qwen4-balanced|bmoe-qwen3.5-uncensored|bmoe-qwen3.6|bmoe-minicpm5|bmoe-qwen3.8|bmoe-gemma4] [--no-mmproj]
   asistenteiacode upgrade-exllama
   asistenteiacode ide [opencode|aider|continue|cline|curl]
 
 Opciones de start/restart:
-  --engine ENGINE      Fuerza el motor: strata | llama | tabby | litert
+  --engine ENGINE      Fuerza el motor: strata | bmoe | llama | tabby | litert
   --port N             Puerto HTTP (defecto: 5050)
   --host IP            Host de escucha (defecto: 127.0.0.1)
   --ctx N              Ventana de contexto / max_seq_len (recomendado >= 32768 para OpenCode)
-  --cache MODE         Caché KV (Tabby: Q4|Q6|Q8; llama.cpp: q8_0|q4_0|f16; Strata: int8|fp8|q4_0|fp16)
+  --cache MODE         Caché KV (Tabby: Q4|Q6|Q8; llama.cpp: q8_0|q4_0|f16; Strata: int8|fp8|q4_0|fp16; BigMoe: k8v4|q8_0|q4_0|f16)
   --effort LVL         Nivel de razonamiento: off | low | high | xhigh
   --thinking on|off    Atajo: off -> effort=off, on -> effort=DEFAULT_EFFORT (o low)
   --cpu-moe-split N    Capas/expertos MoE enviados a CPU/RAM (TabbyAPI y llama.cpp --n-cpu-moe)
+  --no-vision          Desactiva el codificador de visión (TabbyAPI/BMOE/Strata; defecto automático con --dsh)
+  --vision             Fuerza visión local si el preset/modelo la soporta (útil con --dsh si quieres reactivarla)
+  --no-disk-cache      Desactiva el caché KV+recurrente persistente en NVMe de TabbyAPI
   --mtp auto|on|off    Drafting especulativo MTP (Strata y Qwen4 GGUF en llama.cpp; defecto: off)
   --ram-reserve GiB    RAM reservada al sistema al usar Strata (defecto: 4.0 GiB en 15 GiB RAM)
   --backend gpu|cpu    Backend para modelos LiteRT (.litertlm)
@@ -80,6 +87,7 @@ cmd_models() {
             tabby)  model_present_tabby "$mref" && est="listo" ;;
             litert) model_present_litert "$mref" && est="listo" ;;
             llama)  model_present_llama "$mref" && est="listo" ;;
+            bmoe)   model_present_llama "$mref" && est="listo" ;;
             strata)
                 if model_present_strata "$mref"; then
                     est="listo"
@@ -132,7 +140,7 @@ cmd_models() {
 cmd_start() {
     local target="" engine_override=""
     local host="$HOST" port="$PORT" effort="$DEFAULT_EFFORT" fg=0 sync_oc=0 sync_dsh=0 stop_asist=0
-    local ctx_ovr="" cache_ovr="" split_ovr="" litert_be_ovr="" mtp_ovr="" ram_keep="$STRATA_RAM_KEEP_GIB"
+    local ctx_ovr="" cache_ovr="" split_ovr="" litert_be_ovr="" mtp_ovr="" vis_ovr="" ram_keep="$STRATA_RAM_KEEP_GIB"
 
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -164,6 +172,9 @@ cmd_start() {
                 shift ;;
             --cpu-moe-split)   split_ovr="${2:-0}"; shift 2 ;;
             --cpu-moe-split=*) split_ovr="${1#*=}"; shift ;;
+            --no-vision)       vis_ovr="no"; shift ;;
+            --vision)          vis_ovr="yes"; shift ;;
+            --no-disk-cache)   TABBY_DISK_CACHE_DIR=""; TABBY_SYSMEM_KV_MB=0; shift ;;
             --mtp)             mtp_ovr="${2:-auto}"; shift 2 ;;
             --mtp=*)           mtp_ovr="${1#*=}"; shift ;;
             --ram-reserve)     ram_keep="${2:-$STRATA_RAM_KEEP_GIB}"; shift 2 ;;
@@ -189,7 +200,7 @@ cmd_start() {
 
     [ -n "$target" ] || target="$DEFAULT_MODEL"
     if [ -n "$engine_override" ] && ! validate_backend "$engine_override"; then
-        err "Motor inválido: '$engine_override'. Valores válidos: strata | llama | tabby | litert"
+        err "Motor inválido: '$engine_override'. Valores válidos: strata | bmoe | llama | tabby | litert"
         return 1
     fi
 
@@ -206,6 +217,45 @@ cmd_start() {
     [ -n "$ctx_ovr" ] && ctx="$ctx_ovr"
     [ -n "$cache_ovr" ] && cache="$cache_ovr"
     [ -n "$split_ovr" ] && split="$split_ovr"
+    local dsh_wants_vision=0
+    if [ "$sync_dsh" = "1" ]; then
+        if [ "$vis_ovr" = "yes" ]; then
+            dsh_wants_vision=1
+        elif [ "$vis_ovr" = "no" ]; then
+            dsh_wants_vision=0
+        elif vision_flag_enabled "${ASISTENTEIACODE_DSH_VISION:-$DSH_LOCAL_VISION}"; then
+            dsh_wants_vision=1
+        else
+            # En dsh, los modelos locales operan solo en modo texto por defecto (sin visión)
+            # aunque el preset conserve su capacidad multimodal para uso con --vision.
+            vis="no"
+            dsh_wants_vision=0
+        fi
+    fi
+    [ -n "$vis_ovr" ] && vis="$vis_ovr"
+    local strata_vis="$STRATA_VISION_MODE"
+    local strata_vram_res="$STRATA_VRAM_RESERVE"
+    local strata_chunk="$STRATA_PREFILL_CHUNK"
+    if [ "$vis" = "no" ]; then
+        strata_vis="off"
+        # Sin visión: reaprovecha la VRAM/RAM liberada en TabbyAPI EXL3 y Strata (salvo override explícito).
+        if [ "$be" = "tabby" ] && [ "$mref" = "Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" ]; then
+            [ "$res" = "768" ] && res="512"
+            if [ "${ctx:-0}" -ge 196608 ]; then
+                [ -z "$split_ovr" ] && [ "$split" = "226" ] && split="216"
+            elif [ "${ctx:-0}" -ge 98304 ]; then
+                [ -z "$split_ovr" ] && [ "$split" = "212" ] && split="202"
+                [ -z "$cache_ovr" ] && [ "$cache" = "Q4" ] && cache="6,4"
+            elif [ "${ctx:-0}" -ge 49152 ]; then
+                [ -z "$split_ovr" ] && [ "$split" = "196" ] && split="180"
+            fi
+        elif [ "$be" = "strata" ]; then
+            [ "${ASISTENTEIACODE_STRATA_VRAM_RESERVE+x}" != "x" ] && strata_vram_res="512"
+            [ "${ASISTENTEIACODE_STRATA_PREFILL_CHUNK+x}" != "x" ] && [ "${ctx:-0}" -le 131072 ] && strata_chunk="1024"
+        fi
+    elif [ "$vis_ovr" = "yes" ] && [ "${strata_vis,,}" = "off" ]; then
+        strata_vis="cpu"
+    fi
     local litert_be="${litert_be_ovr:-${lbe:-gpu}}"
     local mtp="${mtp_ovr:-$STRATA_MTP_MODE}"
 
@@ -250,7 +300,7 @@ cmd_start() {
     local tools_ok="true"
     case "$mref" in *DeepSeek-R1*|*R1-Distill*) tools_ok="false" ;; esac
 
-    save_active_state "$be" "$mref" "$pkey" "$host" "$port" "$ctx" "$effort" "$tools_ok" "$cache" "$split" "$litert_be" "$mref" "$mtp"
+    save_active_state "$be" "$mref" "$pkey" "$host" "$port" "$ctx" "$effort" "$tools_ok" "$cache" "$split" "$litert_be" "$mref" "$mtp" "$vis"
 
     case "$be" in
         tabby)
@@ -266,7 +316,17 @@ cmd_start() {
             ;;
         strata)
             start_strata "$mref" "$host" "$port" "$ctx" "$cache" "$effort" \
-                "$mtp" "$ram_keep" "$fg" "$STRATA_VRAM_RESERVE" "$STRATA_PREFILL_CHUNK" || return 1
+                "$mtp" "$ram_keep" "$fg" "$strata_vram_res" "$strata_chunk" "$strata_vis" || return 1
+            ;;
+        bmoe)
+            if [ "$vis" = "no" ]; then
+                ASISTENTEIACODE_BMOE_VISION="off" \
+                    start_bmoe "$mref" "$host" "$port" "$ctx" "$cache" "$effort" \
+                    "$mtp" "$fg" "$vis" || return 1
+            else
+                start_bmoe "$mref" "$host" "$port" "$ctx" "$cache" "$effort" \
+                    "$mtp" "$fg" "$vis" || return 1
+            fi
             ;;
         *)
             err "Backend no soportado: $be"
@@ -275,7 +335,13 @@ cmd_start() {
     esac
 
     opencode_auto_sync_if_configured "$sync_oc"
-    [ "$sync_dsh" = "1" ] && dsh_sync --quiet || true
+    if [ "$sync_dsh" = "1" ]; then
+        if [ "$dsh_wants_vision" = "1" ] && [ "$vis" = "yes" ]; then
+            dsh_sync --quiet --vision || true
+        else
+            dsh_sync --quiet --no-vision || true
+        fi
+    fi
 }
 
 cmd_effort() {
@@ -300,7 +366,7 @@ cmd_effort() {
     if server_pid >/dev/null 2>&1 || { [ -n "$ACTIVE_BACKEND" ] && server_up "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}"; }; then
         if [ "$ACTIVE_BACKEND" = "strata" ] && server_up "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}"; then
             if strata_apply_settings "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}" "$new_effort" "${ACTIVE_CTX:-131072}"; then
-                save_active_state "$ACTIVE_BACKEND" "$ACTIVE_MODEL" "$ACTIVE_PRESET" "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}" "${ACTIVE_CTX:-131072}" "$new_effort" "${ACTIVE_TOOLS:-true}" "${ACTIVE_CACHE:-int8}" "${ACTIVE_CPU_MOE_SPLIT:-0}" "${ACTIVE_LITERT_BACKEND:-gpu}" "${ACTIVE_SERVED_MODEL:-$ACTIVE_MODEL}" "${ACTIVE_MTP:-$STRATA_MTP_MODE}"
+                save_active_state "$ACTIVE_BACKEND" "$ACTIVE_MODEL" "$ACTIVE_PRESET" "${ACTIVE_HOST:-$HOST}" "${ACTIVE_PORT:-$PORT}" "${ACTIVE_CTX:-131072}" "$new_effort" "${ACTIVE_TOOLS:-true}" "${ACTIVE_CACHE:-int8}" "${ACTIVE_CPU_MOE_SPLIT:-0}" "${ACTIVE_LITERT_BACKEND:-gpu}" "${ACTIVE_SERVED_MODEL:-$ACTIVE_MODEL}" "${ACTIVE_MTP:-$STRATA_MTP_MODE}" "${ACTIVE_VISION:-}"
                 ok "Effort aplicado en vivo en Strata ($new_effort) sin reiniciar el modelo."
                 return 0
             fi
@@ -346,6 +412,13 @@ cmd_status() {
         echo "Strata:         $(strata_version 2>/dev/null || echo 'instalado')"
     else
         echo "Strata:         no instalado (usa: asistenteiacode install-strata)"
+    fi
+    if bmoe_installed; then
+        local bmoe_be_tag="CPU/Vulkan"
+        bmoe_cuda_installed && bmoe_be_tag="CUDA"
+        echo "BigMoeOnEdge:   $(bmoe_version 2>/dev/null || echo 'instalado') ($bmoe_be_tag)"
+    else
+        echo "BigMoeOnEdge:   no instalado (usa: asistenteiacode install-bmoe)"
     fi
     echo
     local nv_msg=""
@@ -539,8 +612,8 @@ _cmd_backend_opencode() {
         tabby)
             preset="qwen4"
             backend="tabby"
-            ctx="32768"
-            cache="Q8"
+            ctx="65536"
+            cache="6,4"
             mref_default="Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8"
             ;;
         *)
@@ -688,8 +761,10 @@ main() {
         tabby-desktop)   _cmd_backend_opencode tabby --desktop "$@" ;;
         install-llama|upgrade-llama)   llama_install "$@" ;;
         install-strata|upgrade-strata) strata_install "$@" ;;
+        install-bmoe|upgrade-bmoe)     bmoe_install "$@" ;;
         pull)            tabby_pull "$@" ;;
         pull-gguf)       llama_pull "$@" ;;
+        pull-bmoe)       bmoe_pull "$@" ;;
         upgrade-exllama) tabby_upgrade_exllama ;;
         ide)             cmd_ide "$@" ;;
         opencode)

@@ -63,7 +63,12 @@ Ninguna tarea se cierra solo porque compile: debe superar **Build + Unit Tests +
    # Revisar errores tras el recorrido:
    adb logcat -d | grep -E "ERROR|FAILURE|FATAL|Exception|AndroidRuntime|ANR" | tail -n 60
    ```
-5. **Evidencia ante fallos:**
+5. **Evidencia visual y feedback humano (NO usar `read_image` en local):**
    ```bash
    android screen capture --annotate -o /tmp/ui_fail.png
+   # La visión local está desactivada por defecto: NO llames a `read_image` con modelos locales.
+   # Si `android layout -p` no explica un problema visual (WebView, Canvas, solapes o estética),
+   # comparte la ruta `/tmp/ui_fail.png` con el usuario vía `ask_user_question` para pedir feedback humano.
+   # Si necesitas coordenadas exactas de cajas #N anotadas por texto:
+   # android screen resolve --screenshot /tmp/ui_fail.png --string "#3"
    ```

@@ -71,6 +71,45 @@ asistenteiacode stop
 asistenteiacode stop-all
 ```
 
+### Lanzadores DeepSeek Harness (`dsh`, sin visión local por defecto)
+
+Todos los lanzadores arrancan **sin visión local** (reaprovechando VRAM/RAM para más velocidad y precisión) y **sin emulador automático**. Usa `--vision` para reactivar visión en presets compatibles o `--emu`/`--headless` para abrir el emulador Android:
+
+```bash
+# Android Studio
+dsh-android --webapp                        # TabbyAPI Qwen4 64K (~68 tok/s)
+dsh-android --128k --webapp                 # TabbyAPI Qwen4 128K (KV 6,4, ~61 tok/s)
+dsh-android --256k --webapp                 # TabbyAPI Qwen4 256K (~57 tok/s)
+dsh-android --bmoe-qwen4-64k --webapp       # BMOE Qwen4 64K CUDA0 + --overlap
+dsh-android --bmoe-qwen4-128k --webapp      # BMOE Qwen4 128K CUDA0 + --overlap
+dsh-android --bmoe-qwen4-256k --webapp      # BMOE Qwen4 256K CUDA0
+dsh-android --strata --webapp               # Strata Qwen4 Compact 128K
+dsh-android --emu --webapp                  # Con emulador gráfico (opcional)
+dsh-android --vision --webapp               # Con visión local reactivada (opcional)
+
+# BigMoeOnEdge directo (android o game)
+dsh-bmoe game --qwen4-128k                  # Ventana escritorio Game Studio 128K
+dsh-bmoe android --qwen4-128k               # Ventana escritorio Android Studio 128K
+dsh-bmoe game --qwen4-64k --web             # En navegador (:3080)
+dsh-bmoe game --qwen4-128k --vision         # Con proyector mmproj reactivado
+
+# Modelos sin censura (dsh-uncensored)
+dsh-uncensored                              # Qwen4-35B-A3B Uncensored (DealignAI MoE 128K)
+dsh-uncensored --balanced                   # Qwen4-35B-A3B Uncensored Balanced (HauhauCS Q4_K_P 128K)
+dsh-uncensored --fast                       # Qwen3.5-9B Uncensored Aggressive (64K, 100% VRAM)
+dsh-uncensored --fast --128k                # Qwen3.5-9B Uncensored Aggressive (128K, 100% VRAM)
+ia-help                                     # Chuleta resumida de todos los comandos (alias: dsh-help)
+
+# Sincronización y estado en dsh
+asistenteiacode start qwen4 --dsh           # Arrancar preset para dsh (solo texto)
+asistenteiacode start qwen4 --dsh --vision  # Arrancar preset para dsh con visión
+asistenteiacode dsh status                  # Ver modelos e input=[text] en ~/.dsh/settings.yaml
+asistenteiacode dsh sync                    # Resincronizar ~/.dsh/settings.yaml (solo texto)
+asistenteiacode dsh sync --vision           # Resincronizar habilitando visión en el modelo activo
+```
+
+> Chuleta completa (incluyendo todos los comandos de `game-studio`): [`~/.dsh/README.md`](/home/victor/.dsh/README.md).
+
 ### Conectar OpenCode en un comando
 
 ```bash

@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Lanzador dedicado de DeepSeek Harness con modelos sin censura en BigMoeOnEdge (CUDA0).
+# Soporta Qwen4-35B-A3B Uncensored (DealignAI MoE 128K) y Qwen3.5-9B Uncensored Aggressive (100% VRAM rápido).
+
+set -uo pipefail
+
+export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "$ROOT_DIR/lib/common.sh"
+# shellcheck source=../lib/bmoe.sh
+source "$ROOT_DIR/lib/bmoe.sh"
+# shellcheck source=../lib/dsh.sh
+source "$ROOT_DIR/lib/dsh.sh"
+
+usage_dsh_uncensored() {
+    cat <<'EOF'
+Uso: dsh-uncensored [opciones] [-- args_dsh...]
+
+Arranca un modelo sin censura en BigMoeOnEdge (CUDA0) y abre DeepSeek Harness
+(por defecto: Qwen4-35B-A3B Uncensored 128K, ventana escritorio, perfil 'web', solo texto).
+
+Modelos:
+  --qwen4               Qwen4-35B-A3B Uncensored Q4_K_M (DealignAI MoE 128K, defecto)
+  --qwen4-balanced | --balanced
+                        Qwen4-35B-A3B Uncensored Balanced Q4_K_P (HauhauCS MoE 128K, 0 rechazos)
+  --qwen3.5 | --9b | --fast
+                        Qwen3.5-9B Uncensored Aggressive Q4_K_M (100% VRAM 64K, ultra rápido, 0 rechazos)
+
+Modos de contexto:
+  --64k                 64K k8v4 (defecto en --qwen3.5/--fast; más capas en GPU en --qwen4*)
+  --128k                128K k8v4 (defecto en --qwen4 y --qwen4-balanced; válido en --qwen3.5)
+  --256k                256K q4_0 (contexto masivo en --qwen4*; con --qwen3.5 se acota a 128K)
+
+Perfiles de DeepSeek Harness:
+  --profile NAME        Perfil dsh: web (defecto) | android-studio | game-studio | cad-studio
+  --android             Atajo para --profile android-studio
+  --game                Atajo para --profile game-studio
+  --cad                 Atajo para --profile cad-studio
+
+Interfaz y opciones:
+  --desktop | --webapp  Abre dsh como ventana de escritorio (omarchy-launch-webapp :3080) [defecto]
+  --web                 Abre dsh en el navegador web (xdg-open :3080)
+  --tui                 Ejecuta dsh directamente en la terminal actual
+  --project DIR         Carpeta de trabajo inicial (defecto: directorio actual)
+  --effort LVL          Razonamiento: off | low (defecto) | high | xhigh
+  --vision              Reactiva proyector mmproj si está disponible (desactivado por defecto)
+  --no-vision           Fuerza modo solo texto sin mmproj (defecto)
+  --dry-run             Muestra el plan de arranque sin lanzar procesos
+  -h, --help            Muestra esta ayuda
+EOF
+}
+
+model_family="qwen4"
+ctx_tag=""
+profile="web"
+ui_mode="desktop"
+target_dir="$PWD"
+effort_ovr=""
+vision_mode="no"
+dry_run=0
+dsh_args=()
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --qwen4)            model_family="qwen4"; shift ;;
+        --qwen4-balanced|--balanced) model_family="qwen4-balanced"; shift ;;
+        --qwen3.5|--9b|--fast) model_family="qwen3.5"; shift ;;
+        --64k)              ctx_tag="64k"; shift ;;
+        --128k)             ctx_tag="128k"; shift ;;
+        --256k)             ctx_tag="256k"; shift ;;
+        --profile)          profile="${2:-web}"; shift 2 ;;
+        --profile=*)        profile="${1#*=}"; shift ;;
+        --android)          profile="android-studio"; shift ;;
+        --game)             profile="game-studio"; shift ;;
+        --cad)              profile="cad-studio"; shift ;;
+        --desktop|--webapp) ui_mode="desktop"; shift ;;
+        --web)              ui_mode="web"; shift ;;
+        --tui)              ui_mode="tui"; shift ;;
+        --project|-p)       target_dir="${2:-$PWD}"; shift 2 ;;
+        --project=*)        target_dir="${1#*=}"; shift ;;
+        --effort)           effort_ovr="${2:-}"; shift 2 ;;
+        --effort=*)         effort_ovr="${1#*=}"; shift ;;
+        --vision)           vision_mode="yes"; shift ;;
+        --no-vision)        vision_mode="no"; shift ;;
+        --dry-run)          dry_run=1; shift ;;
+        -h|--help)          usage_dsh_uncensored; exit 0 ;;
+        --)                 shift; dsh_args+=("$@"); break ;;
+        *)                  dsh_args+=("$1"); shift ;;
+    esac
+done
+
+if [ "$model_family" = "qwen3.5" ]; then
+    case "${ctx_tag:-64k}" in
+        64k)  preset="bmoe-qwen3.5-uncensored-64k" ;;
+        128k) preset="bmoe-qwen3.5-uncensored-128k" ;;
+        256k)
+            warn "Qwen3.5-9B en 8 GiB VRAM se acota a 128K para mantener el modelo 100% en GPU."
+            preset="bmoe-qwen3.5-uncensored-128k"
+            ;;
+    esac
+elif [ "$model_family" = "qwen4-balanced" ]; then
+    preset="bmoe-qwen4-balanced-${ctx_tag:-128k}"
+else
+    preset="bmoe-qwen4-uncensored-${ctx_tag:-128k}"
+fi
+
+spec="$(resolve_model_spec "$preset" bmoe)" || {
+    err "Preset desconocido: $preset"
+    exit 1
+}
+IFS='|' read -r be mref ctx cache spec_vis _ _ _ _ _ _ _ _ <<<"$spec"
+effort="${effort_ovr:-$DEFAULT_EFFORT}"
+
+effective_vision="no"
+if [ "$vision_mode" = "yes" ] && [ "$spec_vis" = "yes" ] && [ "${ctx:-0}" -lt 262144 ]; then
+    effective_vision="yes"
+fi
+
+if [ "$effective_vision" = "yes" ]; then
+    ram_floor="4608"
+    ram_ceil="4608"
+    vram_headroom="1280"
+    bmoe_vis="auto"
+    vis_flag="--vision"
+    dsh_vis_env="1"
+else
+    if [ "$profile" = "android-studio" ]; then
+        ram_floor="5120"
+        ram_ceil="6656"
+    else
+        ram_floor="6144"
+        ram_ceil="7680"
+    fi
+    vram_headroom="640"
+    bmoe_vis="off"
+    vis_flag="--no-vision"
+    dsh_vis_env="0"
+fi
+
+load_active_state
+needs_start=0
+if ! server_up "$HOST" "$PORT" \
+    || [ "${ACTIVE_BACKEND:-}" != "bmoe" ] \
+    || [ "${ACTIVE_MODEL:-}" != "$mref" ] \
+    || [ "${ACTIVE_CTX:-0}" != "$ctx" ] \
+    || [ "${ACTIVE_CACHE:-}" != "$cache" ] \
+    || { [ -n "${ACTIVE_VISION:-}" ] && [ "${ACTIVE_VISION}" != "$effective_vision" ]; } \
+    || { [ -n "$effort_ovr" ] && [ "${ACTIVE_EFFORT:-}" != "$effort_ovr" ]; }; then
+    needs_start=1
+fi
+
+if [ "$dry_run" = "1" ]; then
+    model_ready="no"
+    model_present_llama "$mref" && model_ready="yes"
+    echo "profile=$profile ui_mode=$ui_mode engine=bmoe preset=$preset model=$mref model_ready=$model_ready ctx=$ctx cache=$cache effort=$effort vision=$effective_vision ram_floor_mb=$ram_floor ram_ceil_mb=$ram_ceil vram_headroom_mb=$vram_headroom target_dir=$target_dir needs_start=$needs_start"
+    exit 0
+fi
+
+_notify() {
+    local urgency="${1:-normal}" title="$2" body="$3"
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u "$urgency" "$title" "$body" 2>/dev/null || true
+    fi
+}
+
+mkdir -p "$HOME/.local/share/dsh"
+launcher_log="$HOME/.local/share/dsh/uncensored-launcher.log"
+
+if [ "$needs_start" = "1" ]; then
+    if ! model_present_llama "$mref"; then
+        err "Falta el modelo '$mref' en $BMOE_MODELS_DIR (descárgalo con: asistenteiacode pull-bmoe $preset)."
+        [ ! -t 1 ] && _notify critical "DSH Uncensored: falta modelo" "Falta $mref en $BMOE_MODELS_DIR"
+        exit 1
+    fi
+    [ ! -t 1 ] && _notify normal "DSH Uncensored" "Arrancando $preset ($((ctx / 1024))K, CUDA0)..."
+    if ! ASISTENTEIACODE_BMOE_VISION="$bmoe_vis" \
+         ASISTENTEIACODE_DSH_VISION="$dsh_vis_env" \
+         ASISTENTEIACODE_BMOE_CACHE_FLOOR_MB="$ram_floor" \
+         ASISTENTEIACODE_BMOE_CACHE_CEIL_MB="$ram_ceil" \
+         ASISTENTEIACODE_BMOE_DEVICE_HEADROOM_MB="$vram_headroom" \
+             "$SCRIPT_DIR/asistenteiacode" start "$preset" \
+                 --engine bmoe \
+                 --ctx "$ctx" \
+                 --cache "$cache" \
+                 --effort "$effort" \
+                 --mtp off \
+                 "$vis_flag" \
+                 --dsh >> "$launcher_log" 2>&1; then
+        err_tail="$(tail -n 6 "$launcher_log" 2>/dev/null | tr '\n' ' ' | cut -c1-220)"
+        [ ! -t 1 ] && _notify critical "DSH Qwen4 Uncensored: error" "${err_tail:-Revisa $launcher_log}"
+        err "Error arrancando $preset. Revisa $launcher_log"
+        exit 1
+    fi
+else
+    "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet "$vis_flag" || exit 1
+fi
+
+[ -d "$target_dir" ] && cd "$target_dir"
+
+dsh_bin="${ASISTENTEIACODE_DSH_BIN:-dsh}"
+if [ "$ui_mode" = "desktop" ] || [ "$ui_mode" = "web" ]; then
+    dsh_log="$HOME/.local/share/dsh/uncensored-${profile}.log"
+    if ! ss -ltn 2>/dev/null | grep -q ':3080 ' \
+        && ! pgrep -f "dsh.*--profile ${profile}" >/dev/null 2>&1; then
+        : > "$dsh_log"
+        setsid "$dsh_bin" --profile "$profile" --no-open "${dsh_args[@]}" >> "$dsh_log" 2>&1 </dev/null &
+    fi
+    dsh_url=""
+    i=0
+    while [ "$i" -lt 30 ]; do
+        dsh_url="$(grep -oE 'http://127\.0\.0\.1:3080/\?token=[^[:space:]]+' "$dsh_log" 2>/dev/null | tail -n 1 || true)"
+        [ -n "$dsh_url" ] && curl -sfL --max-time 1 "$dsh_url" >/dev/null 2>&1 && break
+        sleep 0.5
+        i=$((i + 1))
+    done
+    [ -n "$dsh_url" ] || dsh_url="http://127.0.0.1:3080"
+    if [ "$ui_mode" = "desktop" ] && command -v omarchy-launch-webapp >/dev/null 2>&1; then
+        exec omarchy-launch-webapp "$dsh_url"
+    else
+        exec xdg-open "$dsh_url"
+    fi
+fi
+
+exec "$dsh_bin" --profile "$profile" "${dsh_args[@]}"

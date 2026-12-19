@@ -48,6 +48,15 @@ reload_env() {
     DEFAULT_EFFORT="$(cfg_read DEFAULT_EFFORT low)"
     ASISTENTEIA_DIR="${ASISTENTEIACODE_ASISTENTEIA_DIR:-$(cfg_read ASISTENTEIA_DIR "$HOME/.asistenteia")}"
     TABBY_DIR="${ASISTENTEIACODE_TABBY_DIR:-$(cfg_read TABBY_DIR "$ASISTENTEIA_DIR/exllama/tabbyAPI")}"
+    TABBY_CHUNK_SIZE="${ASISTENTEIACODE_TABBY_CHUNK_SIZE:-$(cfg_read TABBY_CHUNK_SIZE 1024)}"
+    TABBY_SYSMEM_RECURRENT_MB="${ASISTENTEIACODE_TABBY_SYSMEM_RECURRENT_MB:-$(cfg_read TABBY_SYSMEM_RECURRENT_MB 256)}"
+    TABBY_SYSMEM_KV_MB="${ASISTENTEIACODE_TABBY_SYSMEM_KV_MB:-$(cfg_read TABBY_SYSMEM_KV_MB 256)}"
+    TABBY_SYSMEM_MULTIMODAL_MB="${ASISTENTEIACODE_TABBY_SYSMEM_MULTIMODAL_MB:-$(cfg_read TABBY_SYSMEM_MULTIMODAL_MB 64)}"
+    TABBY_EMBED_STREAM_FROM_DISK="${ASISTENTEIACODE_TABBY_EMBED_STREAM_FROM_DISK:-$(cfg_read TABBY_EMBED_STREAM_FROM_DISK true)}"
+    TABBY_RECURRENT_CKPT_PP="${ASISTENTEIACODE_TABBY_RECURRENT_CKPT_PP:-$(cfg_read TABBY_RECURRENT_CKPT_PP 0)}"
+    TABBY_DISK_CACHE_DIR="${ASISTENTEIACODE_TABBY_DISK_CACHE_DIR-$(cfg_read TABBY_DISK_CACHE_DIR "$HOME/.cache/asistenteiacode/tabby-kv-disk")}"
+    TABBY_DISK_CACHE_SIZE_MB="${ASISTENTEIACODE_TABBY_DISK_CACHE_SIZE_MB:-$(cfg_read TABBY_DISK_CACHE_SIZE_MB 20480)}"
+    TABBY_DISK_CACHE_CKPT_INTERVAL="${ASISTENTEIACODE_TABBY_DISK_CACHE_CKPT_INTERVAL:-$(cfg_read TABBY_DISK_CACHE_CKPT_INTERVAL 8192)}"
     LITERT_PYTHON="${ASISTENTEIACODE_LITERT_PYTHON:-$(cfg_read LITERT_PYTHON "$ASISTENTEIA_DIR/venv/bin/python")}"
     LITERT_MODELS_DIR="${ASISTENTEIACODE_LITERT_MODELS_DIR:-$(cfg_read LITERT_MODELS_DIR "$ASISTENTEIA_DIR/models")}"
 
@@ -65,24 +74,83 @@ reload_env() {
     STRATA_DATA_DIR="${ASISTENTEIACODE_STRATA_DATA_DIR:-$(cfg_read STRATA_DATA_DIR "")}"
     STRATA_RAM_KEEP_GIB="${ASISTENTEIACODE_STRATA_RAM_KEEP_GIB:-$(cfg_read STRATA_RAM_KEEP_GIB 5.0)}"
     STRATA_MTP_MODE="${ASISTENTEIACODE_STRATA_MTP_MODE:-$(cfg_read STRATA_MTP_MODE off)}"
+    STRATA_VISION_MODE="${ASISTENTEIACODE_STRATA_VISION_MODE:-$(cfg_read STRATA_VISION_MODE cpu)}"
+    STRATA_VISION_MAX_PIXELS="${ASISTENTEIACODE_STRATA_VISION_MAX_PIXELS:-$(cfg_read STRATA_VISION_MAX_PIXELS 786432)}"
     STRATA_VRAM_RESERVE="${ASISTENTEIACODE_STRATA_VRAM_RESERVE:-$(cfg_read STRATA_VRAM_RESERVE 1024)}"
     STRATA_PREFILL_CHUNK="${ASISTENTEIACODE_STRATA_PREFILL_CHUNK:-$(cfg_read STRATA_PREFILL_CHUNK 512)}"
+
+    BMOE_DIR="${ASISTENTEIACODE_BMOE_DIR:-$(cfg_read BMOE_DIR "$HOME/.local/lib/bigmoeonedge")}"
+    BMOE_SERVER_BIN="${ASISTENTEIACODE_BMOE_SERVER_BIN:-$(cfg_read BMOE_SERVER_BIN "")}"
+    BMOE_DATA_DIR="${ASISTENTEIACODE_BMOE_DATA_DIR:-$(cfg_read BMOE_DATA_DIR "$HOME/.local/share/bigmoeonedge")}"
+    BMOE_MODELS_DIR="${ASISTENTEIACODE_BMOE_MODELS_DIR:-$(cfg_read BMOE_MODELS_DIR "$BMOE_DATA_DIR/models")}"
+    BMOE_CACHE_FLOOR_MB="${ASISTENTEIACODE_BMOE_CACHE_FLOOR_MB:-$(cfg_read BMOE_CACHE_FLOOR_MB 6144)}"
+    BMOE_CACHE_CEIL_MB="${ASISTENTEIACODE_BMOE_CACHE_CEIL_MB:-$(cfg_read BMOE_CACHE_CEIL_MB 7680)}"
+    BMOE_DEVICE_HEADROOM_MB="${ASISTENTEIACODE_BMOE_DEVICE_HEADROOM_MB:-$(cfg_read BMOE_DEVICE_HEADROOM_MB 640)}"
+    BMOE_IO_THREADS="${ASISTENTEIACODE_BMOE_IO_THREADS:-$(cfg_read BMOE_IO_THREADS 4)}"
+    BMOE_THREADS="${ASISTENTEIACODE_BMOE_THREADS:-$(cfg_read BMOE_THREADS 8)}"
+    BMOE_THREADS_BATCH="${ASISTENTEIACODE_BMOE_THREADS_BATCH:-$(cfg_read BMOE_THREADS_BATCH 12)}"
+    BMOE_OVERLAP="${ASISTENTEIACODE_BMOE_OVERLAP:-$(cfg_read BMOE_OVERLAP on)}"
+    BMOE_UBATCH="${ASISTENTEIACODE_BMOE_UBATCH:-$(cfg_read BMOE_UBATCH 512)}"
+    BMOE_CTX_CHECKPOINTS="${ASISTENTEIACODE_BMOE_CTX_CHECKPOINTS:-$(cfg_read BMOE_CTX_CHECKPOINTS 6)}"
+    BMOE_CKPT_MIN_STEP="${ASISTENTEIACODE_BMOE_CKPT_MIN_STEP:-$(cfg_read BMOE_CKPT_MIN_STEP 16384)}"
+    BMOE_IMAGE_MAX_TOKENS="${ASISTENTEIACODE_BMOE_IMAGE_MAX_TOKENS:-$(cfg_read BMOE_IMAGE_MAX_TOKENS 512)}"
+    BMOE_KV_CACHE="${ASISTENTEIACODE_BMOE_KV_CACHE:-$(cfg_read BMOE_KV_CACHE k8v4)}"
+    BMOE_AUTO_PLAN="${ASISTENTEIACODE_BMOE_AUTO_PLAN:-$(cfg_read BMOE_AUTO_PLAN on)}"
+
     REASONING_BUDGET_LOW="${ASISTENTEIACODE_REASONING_BUDGET_LOW:-$(cfg_read REASONING_BUDGET_LOW 1024)}"
     REASONING_BUDGET_HIGH="${ASISTENTEIACODE_REASONING_BUDGET_HIGH:-$(cfg_read REASONING_BUDGET_HIGH 2048)}"
     REASONING_BUDGET_XHIGH="${ASISTENTEIACODE_REASONING_BUDGET_XHIGH:-$(cfg_read REASONING_BUDGET_XHIGH 4096)}"
+    DSH_LOCAL_VISION="${ASISTENTEIACODE_DSH_VISION:-$(cfg_read DSH_LOCAL_VISION off)}"
+}
+
+vision_flag_enabled() {
+    case "${1,,}" in
+        1|on|yes|true) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 reload_env
 
-PRESET_KEYS="strata-qwen4 strata-inkling llama-qwen3.6 llama-qwen4 llama-qwen3.5 qwen4 qwen3.5 qwen3.5-128k qwen3.5-4bpw qwen3-8b qwen3-vl lfm2.5 deepseek-r1 gemma-e4b gemma-12b"
+PRESET_KEYS="qwen4 qwen4-128k qwen4-256k bmoe-qwen4-64k bmoe-qwen4 bmoe-qwen4-128k bmoe-qwen4-256k bmoe-qwen4-uncensored-64k bmoe-qwen4-uncensored bmoe-qwen4-uncensored-128k bmoe-qwen4-uncensored-256k bmoe-qwen4-balanced-64k bmoe-qwen4-balanced bmoe-qwen4-balanced-128k bmoe-qwen4-balanced-256k bmoe-qwen3.5-uncensored-64k bmoe-qwen3.5-uncensored bmoe-qwen3.5-uncensored-128k bmoe-qwen3.6 strata-qwen4 strata-inkling bmoe-minicpm5 bmoe-qwen3.8 bmoe-gemma4 llama-qwen3.6 llama-qwen4 llama-qwen3.5 qwen3.5 qwen3.5-128k qwen3.5-4bpw qwen3-8b qwen3-vl lfm2.5 deepseek-r1 gemma-e4b gemma-12b"
 
 # Formato: BACKEND|MODEL_REF|CTX|CACHE|VISION|TOOL_FMT|CPU_MOE_SPLIT|CPU_MOE_THREADS|MAX_BATCH|RESERVE_MIB|LITERT_BACKEND|DESC
 preset_meta() {
     case "$1" in
         strata-qwen4)
-            echo "strata|qwen4-35b-a3b:Compact|131072|int8|no|qwen3_coder|0|8|1|0||Qwen4 35B-A3B Compact + PLE-Q4 (Strata 128K int8, MTP off GPU+RAM+NVMe)" ;;
+            echo "strata|qwen4-35b-a3b:Compact|131072|int8|yes|qwen3_coder|0|8|1|0||Qwen4 35B-A3B Compact + PLE-Q4 + Vision CPU (Strata 128K int8, MTP off)" ;;
         strata-inkling)
             echo "strata|inkling-2-mini:SQ-10|65536|fp8|no|native|0|8|1|0||Inkling-2-Mini SQ-10 + DFlash2 (Strata 64K fp8, nativo 8 GiB VRAM)" ;;
+        bmoe-minicpm5)
+            echo "bmoe|MiniCPM5-15B-A2.5B-Q4_K_M.gguf|131072|k8v4|no|jinja|0|8|1|1024||MiniCPM5 15B-A2.5B Q4_K_M (BigMoeOnEdge CUDA 128K k8v4, 2.5B activos)" ;;
+        bmoe-qwen3.6)
+            echo "bmoe|Qwen3.6-35B-A3B-Q4_K_M.gguf|131072|k8v4|yes|qwen3_coder|0|8|1|1280||Qwen3.6 35B-A3B Q4_K_M (BigMoeOnEdge CUDA+NVMe 128K k8v4 estable + Visión)" ;;
+        bmoe-qwen4-64k)
+            echo "bmoe|Qwen4-35B-A3B-Q4_K_M.gguf|65536|k8v4|yes|qwen3_coder|0|8|1|1280||Qwen4 35B-A3B Q4_K_M (BMOE CUDA+NVMe 64K k8v4 estable + Visión)" ;;
+        bmoe-qwen4|bmoe-qwen4-128k)
+            echo "bmoe|Qwen4-35B-A3B-Q4_K_M.gguf|131072|k8v4|yes|qwen3_coder|0|8|1|1280||Qwen4 35B-A3B Q4_K_M (BMOE CUDA+NVMe 128K k8v4 contexto grande + Visión)" ;;
+        bmoe-qwen4-256k)
+            echo "bmoe|Qwen4-35B-A3B-Q4_K_M.gguf|262144|q4_0|no|qwen3_coder|0|8|1|1280||Qwen4 35B-A3B Q4_K_M (BMOE CUDA+NVMe 256K q4_0 texto masivo, sin visión)" ;;
+        bmoe-qwen4-uncensored-64k)
+            echo "bmoe|Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf|65536|k8v4|yes|qwen3_coder|0|8|1|640||Qwen4 35B-A3B Uncensored Q4_K_M (BMOE CUDA+NVMe 64K k8v4 DealignAI, sin censura)" ;;
+        bmoe-qwen4-uncensored|bmoe-qwen4-uncensored-128k)
+            echo "bmoe|Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf|131072|k8v4|yes|qwen3_coder|0|8|1|640||Qwen4 35B-A3B Uncensored Q4_K_M (BMOE CUDA+NVMe 128K k8v4 DealignAI, sin censura)" ;;
+        bmoe-qwen4-uncensored-256k)
+            echo "bmoe|Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf|262144|q4_0|no|qwen3_coder|0|8|1|640||Qwen4 35B-A3B Uncensored Q4_K_M (BMOE CUDA+NVMe 256K q4_0 texto masivo, sin censura)" ;;
+        bmoe-qwen4-balanced-64k)
+            echo "bmoe|Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced-Q4_K_P.gguf|65536|k8v4|yes|qwen3_coder|0|8|1|640||Qwen4 35B-A3B Uncensored Balanced Q4_K_P (BMOE CUDA+NVMe 64K k8v4 HauhauCS, 0 rechazos)" ;;
+        bmoe-qwen4-balanced|bmoe-qwen4-balanced-128k)
+            echo "bmoe|Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced-Q4_K_P.gguf|131072|k8v4|yes|qwen3_coder|0|8|1|640||Qwen4 35B-A3B Uncensored Balanced Q4_K_P (BMOE CUDA+NVMe 128K k8v4 HauhauCS, 0 rechazos)" ;;
+        bmoe-qwen4-balanced-256k)
+            echo "bmoe|Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced-Q4_K_P.gguf|262144|q4_0|no|qwen3_coder|0|8|1|640||Qwen4 35B-A3B Uncensored Balanced Q4_K_P (BMOE CUDA+NVMe 256K q4_0 texto masivo, 0 rechazos)" ;;
+        bmoe-qwen3.5-uncensored|bmoe-qwen3.5-uncensored-64k)
+            echo "bmoe|Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf|65536|k8v4|yes|qwen3_5|0|8|1|640||Qwen3.5 9B Uncensored Aggressive Q4_K_M (BMOE 100% VRAM 64K k8v4, 0 rechazos)" ;;
+        bmoe-qwen3.5-uncensored-128k)
+            echo "bmoe|Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf|131072|k8v4|yes|qwen3_5|0|8|1|640||Qwen3.5 9B Uncensored Aggressive Q4_K_M (BMOE 100% VRAM 128K k8v4, 0 rechazos)" ;;
+        bmoe-qwen3.8)
+            echo "bmoe|Qwen3.8-Flash-Next-Q2_K-00001-of-00002.gguf|131072|k8v4|no|qwen3_coder|0|8|1|1024||Qwen3.8-Flash-Next 125B Q2_K (BigMoeOnEdge CUDA+NVMe 128K k8v4, frontera 125B)" ;;
+        bmoe-gemma4)
+            echo "bmoe|gemma-4-26B-A4B-it-Q4_0.gguf|131072|k8v4|yes|gemma4|0|8|1|1024||Gemma 4 26B-A4B Q4_0 + visión (BigMoeOnEdge CUDA+NVMe 128K k8v4)" ;;
         llama-qwen3.6)
             echo "llama|Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf|32768|q8_0|no|jinja|24|8|2048|512||Qwen3.6 35B-A3B IQ3_XXS GGUF (llama.cpp 32K q8_0, GPU+CPU)" ;;
         llama-qwen4)
@@ -90,7 +158,11 @@ preset_meta() {
         llama-qwen3.5)
             echo "llama|Qwen3.5-9B-UD-Q4_K_XL.gguf|65536|q8_0|no|jinja|0|8|2048|256||Qwen3.5 9B Q4_K_XL GGUF (llama.cpp 64K q8_0, 100% GPU rápido)" ;;
         qwen4)
-            echo "tabby|Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8|32768|Q8|no|qwen3_coder|176|8|1|384||Qwen4 35B-A3B EXL3 2.17bpw (Tabby 32K Q8 híbrido GPU+CPU)" ;;
+            echo "tabby|Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8|65536|6,4|yes|qwen3_coder|196|8|1|768||Qwen4 35B-A3B EXL3 2.17bpw (Tabby 64K 6,4 estable + Visión + NVMe KV)" ;;
+        qwen4-128k)
+            echo "tabby|Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8|131072|Q4|yes|qwen3_coder|212|8|1|768||Qwen4 35B-A3B EXL3 2.17bpw (Tabby 128K Q4 contexto grande + Visión + NVMe KV)" ;;
+        qwen4-256k)
+            echo "tabby|Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8|262144|4,2|no|qwen3_coder|226|8|1|768||Qwen4 35B-A3B EXL3 2.17bpw (Tabby 256K 4,2 texto masivo + NVMe KV)" ;;
         qwen3.5)
             echo "tabby|Qwen3.5-9B-exl3-3.00bpw|32768|Q8|no|qwen3_5|0|0|0|96||Qwen3.5 9B EXL3 3.00bpw (100% GPU, rápido)" ;;
         qwen3.5-128k)
@@ -158,7 +230,7 @@ nvidia_driver_mismatch() {
 
 validate_backend() {
     case "$1" in
-        tabby|litert|llama|strata) return 0 ;;
+        tabby|litert|llama|strata|bmoe) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -225,6 +297,7 @@ resolve_litert_path() {
 
 _gguf_search_dirs() {
     local dirs=() d
+    [ -n "${BMOE_MODELS_DIR:-}" ] && dirs+=("$BMOE_MODELS_DIR")
     [ -n "${LLAMA_MODELS_DIR:-}" ] && dirs+=("$LLAMA_MODELS_DIR")
     if [ -n "${EXTRA_GGUF_DIRS:-}" ]; then
         local IFS=':'
@@ -239,7 +312,7 @@ _is_secondary_gguf_shard() {
     case "$1" in
         *-00001-of-*.gguf) return 1 ;;
         *-000[0-9][0-9]-of-*.gguf) return 0 ;;
-        *-PLE-*.gguf|*-ple-*.gguf|*mmproj*.gguf|*Vision*.gguf) return 0 ;;
+        *-PLE-*.gguf|*-ple-*.gguf|*mmproj*.gguf|*Vision*.gguf|*DSpark*.gguf|*dspark*.gguf) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -338,6 +411,7 @@ resolve_model_spec() {
         litert:*) engine_override="${engine_override:-litert}"; input="${input#litert:}" ;;
         llama:*)  engine_override="${engine_override:-llama}";  input="${input#llama:}" ;;
         strata:*) engine_override="${engine_override:-strata}"; input="${input#strata:}" ;;
+        bmoe:*)   engine_override="${engine_override:-bmoe}";   input="${input#bmoe:}" ;;
     esac
 
     if meta="$(preset_meta "$input" 2>/dev/null)"; then
@@ -354,7 +428,7 @@ resolve_model_spec() {
             local tfmt cache="Q8" split=0 threads=0 batch=0 reserve=96
             tfmt="$(infer_tool_format "$input")"
             if [ -f "$TABBY_DIR/models/$input/ngram_embedding.safetensors" ]; then
-                cache="Q4"; split=176; threads=8; batch=1; reserve=384
+                cache="6,4"; split=196; threads=8; batch=1; reserve=768
             fi
             echo "tabby|${input}|8192|${cache}|no|${tfmt}|${split}|${threads}|${batch}|${reserve}||Modelo local EXL3/EXL2|"
             return 0
@@ -367,6 +441,15 @@ resolve_model_spec() {
             p="$(resolve_litert_path "$input")"
             base="$(basename "$p")"
             echo "litert|${base}|0|none|no||0|0|0|0|gpu|Modelo local LiteRT-LM|"
+            return 0
+        fi
+    fi
+
+    if [ "$engine_override" = "bmoe" ]; then
+        local gp base
+        if gp="$(resolve_gguf_path "$input")"; then
+            base="$(basename "$gp")"
+            echo "bmoe|${base}|131072|${BMOE_KV_CACHE}|yes|jinja|0|8|1|${BMOE_DEVICE_HEADROOM_MB}||Modelo local GGUF (BigMoeOnEdge CUDA+NVMe)|"
             return 0
         fi
     fi
@@ -436,7 +519,7 @@ server_up() {
 fetch_served_model_id() {
     local host="${1:-$HOST}" port="${2:-$PORT}"
     local active_id=""
-    active_id="$(curl -sf --max-time 2 "http://${host}:${port}/v1/model" 2>/dev/null | python3 - <<'PY' 2>/dev/null || true
+    active_id="$(curl -sf --max-time 2 "http://${host}:${port}/v1/model" 2>/dev/null | python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
@@ -444,13 +527,12 @@ try:
         print(data["id"])
 except Exception:
     pass
-PY
-)"
+' 2>/dev/null || true)"
     if [ -n "$active_id" ]; then
         printf '%s\n' "$active_id"
         return 0
     fi
-    curl -sf --max-time 3 "http://${host}:${port}/v1/models" 2>/dev/null | python3 - <<'PY' 2>/dev/null || true
+    curl -sf --max-time 3 "http://${host}:${port}/v1/models" 2>/dev/null | python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
@@ -459,7 +541,7 @@ try:
         print(items[0]["id"])
 except Exception:
     pass
-PY
+' 2>/dev/null || true
 }
 
 port_in_use() {
@@ -558,7 +640,7 @@ stop_server() {
         _kill_pid_graceful "$pid" "$pgid"
         rm -f "$PID_FILE"
     fi
-    _kill_pattern "$STATE_DIR/tabby-coding\.yml|$PROJECT_DIR/server/litert_openai_server\.py|llama-server.*--port ${ACTIVE_PORT:-$PORT}([[:space:]]|$)"
+    _kill_pattern "$STATE_DIR/tabby-coding\.yml|$PROJECT_DIR/server/litert_openai_server\.py|llama-server.*--port ${ACTIVE_PORT:-$PORT}([[:space:]]|$)|bmoe-server.*--port ${ACTIVE_PORT:-$PORT}([[:space:]]|$)"
     if ! pgrep -f "$TABBY_DIR/main\.py" >/dev/null 2>&1; then
         _kill_pattern "$TABBY_DIR/venv/bin/python.*multiprocessing\.(spawn|resource_tracker)"
     fi
@@ -581,9 +663,9 @@ stop_all() {
         stop_strata >/dev/null 2>&1 || true
     fi
 
-    log "Deteniendo AsistenteIA y procesos residuales (TabbyAPI/LiteRT/llama.cpp/Strata)..."
+    log "Deteniendo AsistenteIA y procesos residuales (TabbyAPI/LiteRT/llama.cpp/Strata/BigMoeOnEdge)..."
     stop_asistenteia
-    _kill_pattern "$TABBY_DIR/main\.py|$TABBY_DIR/venv/bin/python.*multiprocessing\.(spawn|resource_tracker)|$ASISTENTEIA_DIR/.*(src\.main|stt_worker)|llama-server|strata-q4-lite|strata-inkling"
+    _kill_pattern "$TABBY_DIR/main\.py|$TABBY_DIR/venv/bin/python.*multiprocessing\.(spawn|resource_tracker)|$ASISTENTEIA_DIR/.*(src\.main|stt_worker)|llama-server|bmoe-server|strata-q4-lite|strata-inkling"
 
     if command -v ollama >/dev/null 2>&1; then
         local m
@@ -623,6 +705,7 @@ ACTIVE_CPU_MOE_SPLIT=${10}
 ACTIVE_LITERT_BACKEND=${11}
 ACTIVE_SERVED_MODEL=${12:-$2}
 ACTIVE_MTP=${13:-auto}
+ACTIVE_VISION=${14:-}
 EOF
 }
 
@@ -630,6 +713,7 @@ load_active_state() {
     ACTIVE_BACKEND="" ACTIVE_MODEL="" ACTIVE_PRESET="" ACTIVE_HOST="$HOST" ACTIVE_PORT="$PORT"
     ACTIVE_CTX=32768 ACTIVE_EFFORT="$DEFAULT_EFFORT" ACTIVE_TOOLS=true ACTIVE_CACHE=q8_0
     ACTIVE_CPU_MOE_SPLIT=0 ACTIVE_LITERT_BACKEND=gpu ACTIVE_SERVED_MODEL="" ACTIVE_MTP="$STRATA_MTP_MODE"
+    ACTIVE_VISION=""
     if [ -f "$STATE_DIR/active.env" ]; then
         # shellcheck disable=SC1090
         source "$STATE_DIR/active.env"

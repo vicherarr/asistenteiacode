@@ -386,7 +386,7 @@ start_llama() {
         served="$(fetch_served_model_id "$host" "$port")"
         if [ -n "$served" ]; then
             ACTIVE_SERVED_MODEL="$served"
-            save_active_state "$ACTIVE_BACKEND" "$ACTIVE_MODEL" "$ACTIVE_PRESET" "$host" "$port" "$ctx" "$effort" "$ACTIVE_TOOLS" "$cache" "$cpu_split" "$ACTIVE_LITERT_BACKEND" "$served" "$mtp"
+            save_active_state "$ACTIVE_BACKEND" "$ACTIVE_MODEL" "$ACTIVE_PRESET" "$host" "$port" "$ctx" "$effort" "$ACTIVE_TOOLS" "$cache" "$cpu_split" "$ACTIVE_LITERT_BACKEND" "$served" "$mtp" "${ACTIVE_VISION:-no}"
         fi
         ok "llama.cpp listo en http://${host}:${port}/v1 (modelo: ${served:-$model_id})"
         return 0

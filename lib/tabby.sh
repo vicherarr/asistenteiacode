@@ -38,6 +38,53 @@ write_tabby_config() {
         fi
     fi
 
+    local chunk_size="${TABBY_CHUNK_SIZE:-1024}"
+    local sysmem_rec="${TABBY_SYSMEM_RECURRENT_MB:-256}"
+    local sysmem_kv="${TABBY_SYSMEM_KV_MB:-256}"
+    local sysmem_mm="${TABBY_SYSMEM_MULTIMODAL_MB:-64}"
+    local embed_disk="${TABBY_EMBED_STREAM_FROM_DISK:-true}"
+    local rec_ckpt_pp="${TABBY_RECURRENT_CKPT_PP:-0}"
+    local disk_dir="${TABBY_DISK_CACHE_DIR:-}"
+    local disk_size_mb="${TABBY_DISK_CACHE_SIZE_MB:-20480}"
+    local disk_ckpt_iv="${TABBY_DISK_CACHE_CKPT_INTERVAL:-8192}"
+
+    # Sin visión: reaprovecha los ~600 MiB de RAM/VRAM liberados del codificador visual
+    # para duplicar caché de prefijos en RAM (512/512 MiB) y acelerar prefill (chunk_size=2048 en <=128K MoE).
+    if [ "$vbool" = "false" ]; then
+        if [ "${ASISTENTEIACODE_TABBY_SYSMEM_RECURRENT_MB+x}" != "x" ] && [ "${sysmem_rec:-0}" -gt 0 ] && [ "${sysmem_rec:-0}" -lt 512 ]; then
+            sysmem_rec=512
+        fi
+        if [ "${ASISTENTEIACODE_TABBY_SYSMEM_KV_MB+x}" != "x" ] && [ "${sysmem_kv:-0}" -gt 0 ] && [ "${sysmem_kv:-0}" -lt 512 ]; then
+            sysmem_kv=512
+        fi
+        if [ "${ASISTENTEIACODE_TABBY_CHUNK_SIZE+x}" != "x" ] && [ "${cpu_split:-0}" -gt 0 ] && [ "${ctx:-0}" -lt 196608 ]; then
+            chunk_size=2048
+        fi
+    fi
+
+    if [ "${ctx:-0}" -ge 196608 ]; then
+        [ "${ASISTENTEIACODE_TABBY_CHUNK_SIZE:-}" = "" ] && chunk_size=512
+        [ "${rec_ckpt_pp:-0}" -le 0 ] && rec_ckpt_pp=32768
+        [ "${ASISTENTEIACODE_TABBY_DISK_CACHE_CKPT_INTERVAL:-}" = "" ] && disk_ckpt_iv=16384
+    elif [ "${ctx:-0}" -ge 98304 ]; then
+        [ "${rec_ckpt_pp:-0}" -le 0 ] && rec_ckpt_pp=16384
+    elif [ "${ctx:-0}" -ge 49152 ]; then
+        [ "${rec_ckpt_pp:-0}" -le 0 ] && rec_ckpt_pp=8192
+    else
+        [ "${rec_ckpt_pp:-0}" -le 0 ] && rec_ckpt_pp=4096
+        [ "${ASISTENTEIACODE_TABBY_DISK_CACHE_CKPT_INTERVAL:-}" = "" ] && disk_ckpt_iv=4096
+    fi
+
+    local use_disk_cache=0
+    if [ -n "$disk_dir" ] && [ "${ctx:-0}" -ge 32768 ]; then
+        use_disk_cache=1
+        mkdir -p "$disk_dir" 2>/dev/null || true
+        [ "${sysmem_kv:-0}" -lt 256 ] && sysmem_kv=256
+    fi
+
+    local cache_yaml="$cache_mode"
+    case "$cache_yaml" in *,*) cache_yaml="\"$cache_yaml\"" ;; esac
+
     mkdir -p "$STATE_DIR"
     {
         cat <<YAML
@@ -58,11 +105,17 @@ model:
   model_name: $model_name
   max_seq_len: $ctx
   cache_size: $ctx
-  cache_mode: $cache_mode
+  cache_mode: $cache_yaml
+  chunk_size: $chunk_size
   gpu_split_auto: true
   autosplit_reserve: [$reserve_mib]
   inline_model_loading: false
   vision: $vbool
+YAML
+        if [ "$vbool" = "true" ]; then
+            echo "  vision_offload: true"
+        fi
+        cat <<YAML
   tool_format: $tool_fmt
   reasoning: true
   reasoning_start_token: auto
@@ -71,6 +124,9 @@ model:
 YAML
         if [ -f "$TABBY_DIR/models/$model_name/ngram_embedding.safetensors" ]; then
             echo "  ngram_ram: false"
+        fi
+        if [ "$embed_disk" = "true" ] && { [ -f "$TABBY_DIR/models/$model_name/ngram_embedding.safetensors" ] || [ "${cpu_split:-0}" -gt 0 ]; }; then
+            echo "  embed_stream_from_disk: true"
         fi
         if [ "${max_batch:-0}" -gt 0 ]; then
             echo "  max_batch_size: $max_batch"
@@ -83,14 +139,27 @@ YAML
         if [ "${rbudget:-0}" -gt 0 ]; then
             echo "  reasoning_budget_tokens: $rbudget"
         fi
-        echo "  recurrent_checkpoint_interval_pp: 2048"
+        echo "  recurrent_checkpoint_interval_pp: $rec_ckpt_pp"
         [ -n "$tvars_block" ] && printf '%s\n' "$tvars_block"
 
         cat <<YAML
 
 memory:
-  sysmem_recurrent_cache: 1024
-  sysmem_kv_cache: 512
+  sysmem_recurrent_cache: $sysmem_rec
+  sysmem_kv_cache: $sysmem_kv
+YAML
+        if [ "$use_disk_cache" = "1" ]; then
+            cat <<YAML
+  disk_cache_dir: $disk_dir
+  disk_cache_size: $disk_size_mb
+  disk_cache_flush_on_idle: true
+  disk_cache_checkpoint_interval: $disk_ckpt_iv
+YAML
+        fi
+        if [ "$vbool" = "true" ]; then
+            echo "  sysmem_multimodal_cache: $sysmem_mm"
+        fi
+        cat <<YAML
 
 sampling:
   temperature:
@@ -128,16 +197,20 @@ start_tabby() {
     write_tabby_config "$model_name" "$host" "$port" "$ctx" "$cache_mode" "$vision" \
         "$tool_fmt" "$effort" "$cpu_split" "$cpu_threads" "$max_batch" "$reserve_mib"
 
+    local cuda_alloc_conf="${PYTORCH_ALLOC_CONF:-${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True,garbage_collection_threshold:0.8}}"
+
     if [ "$fg" = "1" ]; then
         log "Arrancando TabbyAPI en primer plano ($model_name en http://$host:$port/v1)..."
         cd "$TABBY_DIR" || return 1
-        exec "$TABBY_DIR/venv/bin/python" "$TABBY_DIR/main.py" --config "$STATE_DIR/tabby-coding.yml"
+        exec env PYTORCH_ALLOC_CONF="$cuda_alloc_conf" \
+            "$TABBY_DIR/venv/bin/python" "$TABBY_DIR/main.py" --config "$STATE_DIR/tabby-coding.yml"
     fi
 
-    log "Arrancando TabbyAPI ($model_name, ctx=$ctx, cache=$cache_mode, effort=$effort)..."
+    log "Arrancando TabbyAPI ($model_name, ctx=$ctx, cache=$cache_mode, effort=$effort, split=$cpu_split, reserve=${reserve_mib}MiB)..."
     (
         cd "$TABBY_DIR" || exit 1
-        exec setsid "$TABBY_DIR/venv/bin/python" "$TABBY_DIR/main.py" \
+        exec env PYTORCH_ALLOC_CONF="$cuda_alloc_conf" \
+            setsid "$TABBY_DIR/venv/bin/python" "$TABBY_DIR/main.py" \
             --config "$STATE_DIR/tabby-coding.yml" >"$LOG_FILE" 2>&1 < /dev/null
     ) &
     local pid=$!

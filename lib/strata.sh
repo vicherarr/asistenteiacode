@@ -70,6 +70,7 @@ strata_build_launch_args() {
     local ref="$1" host="$2" port="$3" ctx="$4" cache="$5" effort="$6"
     local mtp="${7:-$STRATA_MTP_MODE}" ram_keep="${8:-$STRATA_RAM_KEEP_GIB}"
     local vram_reserve="${9:-$STRATA_VRAM_RESERVE}" chunk="${10:-$STRATA_PREFILL_CHUNK}"
+    local vision="${11:-$STRATA_VISION_MODE}"
     local family="" model="" model_path=""
 
     case "$ref" in
@@ -98,10 +99,14 @@ strata_build_launch_args() {
         args+=("--family" "$family" "--model" "$model")
     fi
 
+    if [ "$family" != "qwen4-35b-a3b" ] && [[ "${ref,,}" != *qwen4* ]]; then
+        vision="off"
+    fi
+
     args+=(
         "--context" "$ctx"
         "--kv" "$kv"
-        "--vision" "off"
+        "--vision" "$vision"
         "--parallel" "1"
     )
 
@@ -177,6 +182,7 @@ strata_apply_settings() {
 _strata_prepare_serve_profile() {
     local ref="$1" host="$2" port="$3" ctx="$4" kv="$5" effort="$6"
     local mtp="$7" ram_keep="$8" vram_reserve="$9" chunk="${10}"
+    local vision="${11:-$STRATA_VISION_MODE}" max_pixels="${12:-$STRATA_VISION_MAX_PIXELS}"
     local launch_dir="${ASISTENTEIACODE_STRATA_LAUNCH_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/strata/launch}"
     [ -d "$launch_dir" ] || return 1
 
@@ -191,7 +197,7 @@ _strata_prepare_serve_profile() {
     mkdir -p "$STATE_DIR"
     local out_json="$STATE_DIR/strata-coding.json"
 
-    python3 - "$ref" "$host" "$port" "$ctx" "$kv" "$effort" "$mtp" "$ram_keep" "$vram_reserve" "$chunk" "$budget" "$launch_dir" "$STATE_DIR" "${STRATA_DATA_DIR:-}" "$out_json" <<'PY' 2>/dev/null
+    python3 - "$ref" "$host" "$port" "$ctx" "$kv" "$effort" "$mtp" "$ram_keep" "$vram_reserve" "$chunk" "$budget" "$launch_dir" "$STATE_DIR" "${STRATA_DATA_DIR:-}" "$out_json" "$vision" "$max_pixels" <<'PY' 2>/dev/null
 import json
 import os
 import sys
@@ -213,7 +219,9 @@ from pathlib import Path
     state_dir,
     strata_data_dir,
     out_json,
-) = sys.argv[1:16]
+    vision,
+    max_pixels,
+) = sys.argv[1:18]
 
 port = int(port_s)
 ctx = int(ctx_s)
@@ -245,6 +253,18 @@ def _set_flag(args, flag, value):
         i += 1
     if not replaced and value not in ("", "auto"):
         out.extend([flag, str(value)])
+    return out
+
+
+def _del_flag(args, flag):
+    out = []
+    i = 0
+    while i < len(args):
+        if args[i] == flag:
+            i += 2 if (i + 1 < len(args) and not str(args[i + 1]).startswith("--")) else 1
+            continue
+        out.append(args[i])
+        i += 1
     return out
 
 
@@ -295,6 +315,25 @@ args = _set_flag(args, "--max-ctx", str(ctx))
 args = _set_flag(args, "--kv", kv)
 args = _set_flag(args, "--vram-reserve", vram_reserve)
 args = _set_flag(args, "--chunk", chunk)
+args = _del_flag(args, "--vision-reserve-mib")
+if vision.lower() != "off" and "qwen4" in ref_lower:
+    model_path_val = _flag_val(args, "--model")
+    v_cand = Path(model_path_val).parent / "Qwen4-35B-A3B-Vision.strata" if model_path_val else Path()
+    if not v_cand.is_file() and strata_data_dir:
+        v_cand = Path(strata_data_dir) / "models" / "qwen4-35b-a3b" / "Qwen4-35B-A3B-Vision.strata"
+    if not v_cand.is_file():
+        v_cand = Path.home() / ".local/share/strata/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Vision.strata"
+    if v_cand.is_file():
+        args = _set_flag(args, "--vision", str(v_cand))
+        args = _set_flag(args, "--vision-device", vision.lower())
+        if max_pixels not in ("", "off", "0"):
+            args = _set_flag(args, "--vision-max-pixels", str(max_pixels))
+    else:
+        for f in ("--vision", "--vision-device", "--vision-max-pixels"):
+            args = _del_flag(args, f)
+else:
+    for f in ("--vision", "--vision-device", "--vision-max-pixels"):
+        args = _del_flag(args, f)
 new_cfg["args"] = args
 new_cfg["args_derived"] = list(args)
 new_cfg["args_written"] = list(args)
@@ -337,6 +376,7 @@ start_strata() {
     local ref="$1" host="$2" port="$3" ctx="$4" cache="$5" effort="$6"
     local mtp="${7:-$STRATA_MTP_MODE}" ram_keep="${8:-$STRATA_RAM_KEEP_GIB}" fg="${9:-0}"
     local vram_reserve="${10:-$STRATA_VRAM_RESERVE}" chunk="${11:-$STRATA_PREFILL_CHUNK}"
+    local vision="${12:-$STRATA_VISION_MODE}"
     local kv
     kv="$(_strata_norm_kv "$cache")"
 
@@ -347,8 +387,8 @@ start_strata() {
     fi
 
     local profile="" serve_pid=""
-    if profile="$(_strata_prepare_serve_profile "$ref" "$host" "$port" "$ctx" "$kv" "$effort" "$mtp" "$ram_keep" "$vram_reserve" "$chunk")"; then
-        log "Arrancando Strata ($ref, ctx=$ctx, kv=$kv, effort=$effort, mtp=$mtp, ram_keep=${ram_keep}GiB, chunk=$chunk, recovery=recover)..."
+    if profile="$(_strata_prepare_serve_profile "$ref" "$host" "$port" "$ctx" "$kv" "$effort" "$mtp" "$ram_keep" "$vram_reserve" "$chunk" "$vision")"; then
+        log "Arrancando Strata ($ref, ctx=$ctx, kv=$kv, effort=$effort, mtp=$mtp, vision=$vision, ram_keep=${ram_keep}GiB, chunk=$chunk, recovery=recover)..."
         if [ "$fg" = "1" ]; then
             "$bin" serve --profile "$profile" 2>&1 | tee "$LOG_FILE" || return 1
         else
@@ -357,9 +397,9 @@ start_strata() {
         fi
     else
         local args=()
-        mapfile -t args < <(strata_build_launch_args "$ref" "$host" "$port" "$ctx" "$cache" "$effort" "$mtp" "$ram_keep" "$vram_reserve" "$chunk")
+        mapfile -t args < <(strata_build_launch_args "$ref" "$host" "$port" "$ctx" "$cache" "$effort" "$mtp" "$ram_keep" "$vram_reserve" "$chunk" "$vision")
 
-        log "Arrancando Strata ($ref, ctx=$ctx, kv=$kv, effort=$effort, mtp=$mtp, ram_keep=${ram_keep}GiB)..."
+        log "Arrancando Strata ($ref, ctx=$ctx, kv=$kv, effort=$effort, mtp=$mtp, vision=$vision, ram_keep=${ram_keep}GiB)..."
         if [ "$fg" = "1" ]; then
             "$bin" "${args[@]}" 2>&1 | tee "$LOG_FILE" || return 1
         else
@@ -418,7 +458,7 @@ start_strata() {
     served="$(fetch_served_model_id "$host" "$port")"
     if [ -n "$served" ]; then
         ACTIVE_SERVED_MODEL="$served"
-        save_active_state "$ACTIVE_BACKEND" "$ACTIVE_MODEL" "$ACTIVE_PRESET" "$host" "$port" "$ctx" "$effort" "$ACTIVE_TOOLS" "$cache" "$ACTIVE_CPU_MOE_SPLIT" "$ACTIVE_LITERT_BACKEND" "$served" "$mtp"
+        save_active_state "$ACTIVE_BACKEND" "$ACTIVE_MODEL" "$ACTIVE_PRESET" "$host" "$port" "$ctx" "$effort" "$ACTIVE_TOOLS" "$cache" "$ACTIVE_CPU_MOE_SPLIT" "$ACTIVE_LITERT_BACKEND" "$served" "$mtp" "${ACTIVE_VISION:-}"
     fi
 
     ok "Strata listo en http://${host}:${port}/v1 (modelo: ${served:-$ref})"

@@ -15,6 +15,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$ROOT_DIR/lib/common.sh"
 # shellcheck source=../lib/strata.sh
 source "$ROOT_DIR/lib/strata.sh"
+# shellcheck source=../lib/bmoe.sh
+source "$ROOT_DIR/lib/bmoe.sh"
 # shellcheck source=../lib/dsh.sh
 source "$ROOT_DIR/lib/dsh.sh"
 
@@ -22,55 +24,89 @@ usage_dsh_android() {
     cat <<'EOF'
 Uso: dsh-android [opciones] [-- args_dsh...]
 
-Prepara el entorno completo de diseño/desarrollo Android:
-  1. Arranca/verifica el LLM local (por defecto: strata-qwen4 128K int8 -> qwen4-35b-a3b-compact)
-  2. Sincroniza ~/.dsh/settings.yaml con el modelo activo
-  3. Arranca el emulador medium_phone con ventana gráfica (QT_QPA_PLATFORM=xcb)
+Prepara el entorno de diseño/desarrollo Android:
+  1. Arranca/verifica el LLM local (por defecto: qwen4 -> TabbyAPI Qwen4-35B-A3B EXL3 64K 6,4 + NVMe KV, solo texto)
+  2. Sincroniza ~/.dsh/settings.yaml con el modelo activo (sin visión por defecto; usa --vision para activarla)
+  3. Opcionalmente arranca el emulador medium_phone solo si se pasa --emu o --headless
   4. Abre DeepSeek Harness con el perfil android-studio
 
 Opciones:
-  --strata          Usa Strata Qwen4 Compact 128K int8 (defecto estable)
+  --tabby-qwen4     Usa TabbyAPI Qwen4 35B-A3B EXL3 64K 6,4 (defecto estable ~58-62 tok/s, solo texto; --vision opcional)
+  --128k            Usa TabbyAPI Qwen4 35B-A3B EXL3 128K Q4 + NVMe KV (~50-58 tok/s, solo texto; --vision opcional)
+  --256k            Usa TabbyAPI Qwen4 35B-A3B EXL3 256K 4,2 texto masivo + NVMe KV (~40-48 tok/s)
+  --strata          Usa Strata Qwen4 Compact 128K int8
+  --bmoe            Usa BigMoeOnEdge CUDA+NVMe (defecto: bmoe-qwen4 128K k8v4)
+  --bmoe-qwen4-64k  Usa BigMoeOnEdge Qwen4-35B-A3B Q4_K_M 64K k8v4 (solo texto; --vision opcional)
+  --bmoe-qwen4-128k Usa BigMoeOnEdge Qwen4-35B-A3B Q4_K_M 128K k8v4 (solo texto; --vision opcional)
+  --bmoe-qwen4-256k Usa BigMoeOnEdge Qwen4-35B-A3B Q4_K_M 256K q4_0 texto masivo (sin visión)
+  --bmoe-qwen3.6    Usa BigMoeOnEdge Qwen3.6-35B-A3B Q4_K_M 128K k8v4
+  --bmoe-qwen4      Usa BigMoeOnEdge Qwen4-35B-A3B Q4_K_M 128K k8v4
+  --bmoe-minicpm5   Usa BigMoeOnEdge MiniCPM5-15B-A2.5B Q4_K_M 128K k8v4
+  --bmoe-qwen3.8    Usa BigMoeOnEdge Qwen3.8-Flash-Next 125B Q2_K 128K k8v4
+  --bmoe-gemma4     Usa BigMoeOnEdge Gemma 4 26B-A4B Q4_0 128K k8v4
   --tabby           Usa TabbyAPI Qwen3.5 9B 128K Q4 (ligero en RAM si compilas pesado)
   --preset NAME     Fuerza otro preset de asistenteiacode
-  --ctx N           Ventana de contexto (defecto: 131072)
+  --ctx N           Ventana de contexto (defecto: del preset, 32768 en qwen4)
   --effort LVL      Effort inicial: off | low | high | xhigh
+  --vision          Reactiva la visión local si el preset la soporta (desactivada por defecto en dsh)
+  --no-vision       Fuerza modo solo texto sin visión local (defecto)
   --avd NAME        AVD del emulador (defecto: medium_phone)
+  --emu             Arranca el emulador con ventana gráfica (QT_QPA_PLATFORM=xcb)
   --headless        Arranca el emulador sin ventana (ahorra ~740 MiB VRAM)
-  --no-emu          No arranca el emulador automáticamente
+  --no-emu          No arranca el emulador automáticamente (defecto)
   --webapp          Modo escritorio: ejecuta dsh en segundo plano y abre la ventana webapp (:3080)
+  --web             Modo web navegador: ejecuta dsh en segundo plano y abre :3080 en el navegador
   --dry-run         Muestra el plan de arranque sin modificar ni lanzar procesos
   -h, --help        Muestra esta ayuda
 EOF
 }
 
-preset="strata-qwen4"
+preset="qwen4"
 ctx_ovr=""
 effort_ovr=""
+vision_mode="no"
 avd="medium_phone"
-emu_mode="gui"
+emu_mode="none"
 webapp=0
+web_browser=0
 dry_run=0
 dsh_args=()
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --strata)    preset="strata-qwen4"; shift ;;
-        --tabby)     preset="qwen3.5-128k"; shift ;;
-        --preset)    preset="${2:-}"; shift 2 ;;
-        --preset=*)  preset="${1#*=}"; shift ;;
-        --ctx)       ctx_ovr="${2:-}"; shift 2 ;;
-        --ctx=*)     ctx_ovr="${1#*=}"; shift ;;
-        --effort)    effort_ovr="${2:-}"; shift 2 ;;
-        --effort=*)  effort_ovr="${1#*=}"; shift ;;
-        --avd)       avd="${2:-medium_phone}"; shift 2 ;;
-        --avd=*)     avd="${1#*=}"; shift ;;
-        --headless)  emu_mode="headless"; shift ;;
-        --no-emu)    emu_mode="none"; shift ;;
-        --webapp)    webapp=1; shift ;;
-        --dry-run)   dry_run=1; shift ;;
-        -h|--help)   usage_dsh_android; exit 0 ;;
-        --)          shift; dsh_args+=("$@"); break ;;
-        *)           dsh_args+=("$1"); shift ;;
+        --strata)       preset="strata-qwen4"; shift ;;
+        --bmoe)           preset="bmoe-qwen4"; shift ;;
+        --bmoe-qwen4-64k) preset="bmoe-qwen4-64k"; shift ;;
+        --bmoe-qwen4-128k) preset="bmoe-qwen4-128k"; shift ;;
+        --bmoe-qwen4-256k) preset="bmoe-qwen4-256k"; shift ;;
+        --bmoe-qwen3.6)   preset="bmoe-qwen3.6"; shift ;;
+        --bmoe-qwen4)     preset="bmoe-qwen4"; shift ;;
+        --bmoe-minicpm5) preset="bmoe-minicpm5"; shift ;;
+        --bmoe-qwen3.8) preset="bmoe-qwen3.8"; shift ;;
+        --bmoe-gemma4)  preset="bmoe-gemma4"; shift ;;
+        --tabby-qwen4)  preset="qwen4"; shift ;;
+        --128k|--tabby-128k) preset="qwen4-128k"; shift ;;
+        --256k|--tabby-256k) preset="qwen4-256k"; shift ;;
+        --tabby)        preset="qwen3.5-128k"; shift ;;
+        --preset)       preset="${2:-}"; shift 2 ;;
+        --preset=*)     preset="${1#*=}"; shift ;;
+        --ctx)          ctx_ovr="${2:-}"; shift 2 ;;
+        --ctx=*)        ctx_ovr="${1#*=}"; shift ;;
+        --effort)       effort_ovr="${2:-}"; shift 2 ;;
+        --effort=*)     effort_ovr="${1#*=}"; shift ;;
+        --vision)       vision_mode="yes"; shift ;;
+        --no-vision)    vision_mode="no"; shift ;;
+        --avd)          avd="${2:-medium_phone}"; shift 2 ;;
+        --avd=*)        avd="${1#*=}"; shift ;;
+        --emu)          emu_mode="gui"; shift ;;
+        --headless)     emu_mode="headless"; shift ;;
+        --no-emu)       emu_mode="none"; shift ;;
+        --webapp)       webapp=1; web_browser=0; shift ;;
+        --web)          web_browser=1; webapp=0; shift ;;
+        --dry-run)      dry_run=1; shift ;;
+        -h|--help)      usage_dsh_android; exit 0 ;;
+        --)             shift; dsh_args+=("$@"); break ;;
+        *)              dsh_args+=("$1"); shift ;;
     esac
 done
 
@@ -78,10 +114,28 @@ spec="$(resolve_model_spec "$preset")" || {
     err "Preset desconocido: $preset"
     exit 1
 }
-IFS='|' read -r be mref spec_ctx cache _ _ _ _ _ _ _ _ _ <<<"$spec"
+IFS='|' read -r be mref spec_ctx cache spec_vis _ _ _ _ _ _ _ _ <<<"$spec"
 ctx="${ctx_ovr:-$spec_ctx}"
 effort="${effort_ovr:-$DEFAULT_EFFORT}"
 dsh_model="$(_dsh_served_model_id "$be" "$mref" "")"
+effective_vision="no"
+if [ "$vision_mode" = "yes" ] && [ "$spec_vis" = "yes" ]; then
+    effective_vision="yes"
+fi
+
+effective_cache="$cache"
+if [ "$be" = "tabby" ] && [ "$effective_vision" = "no" ] && [ "$mref" = "Qwen4-35B-A3B-exl3-2.17bpw_h3_ng8" ] && [ "${ctx:-0}" -ge 98304 ] && [ "${ctx:-0}" -lt 196608 ] && [ "$cache" = "Q4" ]; then
+    effective_cache="6,4"
+fi
+
+strata_ram_keep="$STRATA_RAM_KEEP_GIB"
+strata_vram_res="$STRATA_VRAM_RESERVE"
+strata_chunk="$STRATA_PREFILL_CHUNK"
+if [ "$be" = "strata" ] && [ "$effective_vision" = "no" ] && [ "$emu_mode" != "gui" ]; then
+    strata_ram_keep="${ASISTENTEIACODE_STRATA_RAM_KEEP_GIB:-3.5}"
+    strata_vram_res="${ASISTENTEIACODE_STRATA_VRAM_RESERVE:-512}"
+    strata_chunk="${ASISTENTEIACODE_STRATA_PREFILL_CHUNK:-1024}"
+fi
 
 load_active_state
 needs_start=0
@@ -89,23 +143,61 @@ if ! server_up "$HOST" "$PORT" \
     || [ "${ACTIVE_BACKEND:-}" != "$be" ] \
     || [ "${ACTIVE_MODEL:-}" != "$mref" ] \
     || [ "${ACTIVE_CTX:-0}" != "$ctx" ] \
+    || { [ -n "${ACTIVE_VISION:-}" ] && [ "${ACTIVE_VISION}" != "$effective_vision" ]; } \
     || { [ -n "$effort_ovr" ] && [ "${ACTIVE_EFFORT:-}" != "$effort_ovr" ]; }; then
     needs_start=1
 fi
 
 if [ "$dry_run" = "1" ]; then
-    echo "preset=$preset backend=$be ctx=$ctx cache=$cache effort=$effort ram_keep=$STRATA_RAM_KEEP_GIB vram_reserve=$STRATA_VRAM_RESERVE dsh_model=$dsh_model avd=$avd emu_mode=$emu_mode webapp=$webapp needs_start=$needs_start profile=android-studio"
+    echo "preset=$preset backend=$be ctx=$ctx cache=$effective_cache effort=$effort vision=$effective_vision ram_keep=$strata_ram_keep vram_reserve=$strata_vram_res dsh_model=$dsh_model avd=$avd emu_mode=$emu_mode webapp=$webapp web=$web_browser needs_start=$needs_start profile=android-studio"
     exit 0
 fi
 
 if [ "$needs_start" = "1" ]; then
     start_args=("$preset" --ctx "$ctx" --effort "$effort" --dsh)
-    if [ "$be" = "strata" ]; then
-        start_args+=(--ram-reserve "$STRATA_RAM_KEEP_GIB" --mtp off)
+    if [ "$effective_vision" = "yes" ]; then
+        start_args+=(--vision)
+    else
+        start_args+=(--no-vision)
     fi
-    "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}" || exit 1
+    if [ "$be" = "strata" ]; then
+        strata_vis="off"
+        [ "$effective_vision" = "yes" ] && strata_vis="cpu"
+        start_args+=(--ram-reserve "$strata_ram_keep" --mtp off)
+        ASISTENTEIACODE_STRATA_VISION_MODE="$strata_vis" \
+        ASISTENTEIACODE_STRATA_VRAM_RESERVE="$strata_vram_res" \
+        ASISTENTEIACODE_STRATA_PREFILL_CHUNK="$strata_chunk" \
+        ASISTENTEIACODE_DSH_VISION="$( [ "$effective_vision" = "yes" ] && echo 1 || echo 0 )" \
+            "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}" || exit 1
+    elif [ "$be" = "bmoe" ]; then
+        start_args+=(--engine bmoe --cache "$cache" --mtp off)
+        bmoe_vis="off"
+        bmoe_floor="5120"
+        bmoe_ceil="6656"
+        bmoe_headroom="640"
+        if [ "$effective_vision" = "yes" ] || [ "$emu_mode" = "gui" ]; then
+            [ "$effective_vision" = "yes" ] && bmoe_vis="auto"
+            bmoe_floor="4608"
+            bmoe_ceil="4608"
+            bmoe_headroom="1280"
+        fi
+        ASISTENTEIACODE_BMOE_VISION="$bmoe_vis" \
+        ASISTENTEIACODE_DSH_VISION="$( [ "$effective_vision" = "yes" ] && echo 1 || echo 0 )" \
+        ASISTENTEIACODE_BMOE_CACHE_FLOOR_MB="${ASISTENTEIACODE_BMOE_CACHE_FLOOR_MB:-$bmoe_floor}" \
+        ASISTENTEIACODE_BMOE_CACHE_CEIL_MB="${ASISTENTEIACODE_BMOE_CACHE_CEIL_MB:-$bmoe_ceil}" \
+        ASISTENTEIACODE_BMOE_DEVICE_HEADROOM_MB="${ASISTENTEIACODE_BMOE_DEVICE_HEADROOM_MB:-$bmoe_headroom}" \
+        ASISTENTEIACODE_BMOE_IMAGE_MAX_TOKENS="${ASISTENTEIACODE_BMOE_IMAGE_MAX_TOKENS:-512}" \
+            "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}" || exit 1
+    else
+        ASISTENTEIACODE_DSH_VISION="$( [ "$effective_vision" = "yes" ] && echo 1 || echo 0 )" \
+            "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}" || exit 1
+    fi
 else
-    "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet || exit 1
+    if [ "$effective_vision" = "yes" ]; then
+        "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet --vision || exit 1
+    else
+        "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet --no-vision || exit 1
+    fi
 fi
 
 if [ "$emu_mode" != "none" ]; then
@@ -119,7 +211,7 @@ if [ "$emu_mode" != "none" ]; then
 fi
 
 dsh_bin="${ASISTENTEIACODE_DSH_BIN:-dsh}"
-if [ "$webapp" = "1" ]; then
+if [ "$webapp" = "1" ] || [ "$web_browser" = "1" ]; then
     mkdir -p "$HOME/.local/share/dsh"
     dsh_log="$HOME/.local/share/dsh/android-studio.log"
     if ! ss -ltn 2>/dev/null | grep -q ':3080 ' \
@@ -136,7 +228,7 @@ if [ "$webapp" = "1" ]; then
         i=$((i + 1))
     done
     [ -n "$dsh_url" ] || dsh_url="http://127.0.0.1:3080"
-    if command -v omarchy-launch-webapp >/dev/null 2>&1; then
+    if [ "$webapp" = "1" ] && command -v omarchy-launch-webapp >/dev/null 2>&1; then
         exec omarchy-launch-webapp "$dsh_url"
     else
         exec xdg-open "$dsh_url"
