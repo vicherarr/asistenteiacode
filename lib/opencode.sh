@@ -33,7 +33,7 @@ _collect_opencode_models_json() {
             case "$be" in
                 tabby)  model_present_tabby "$mref" || continue ;;
                 litert) model_present_litert "$mref" || continue ;;
-                llama)  model_present_llama "$mref" || continue ;;
+                llama|bmoe) model_present_llama "$mref" || continue ;;
                 strata)
                     model_present_strata "$mref" || continue
                     oc_id="$(_strata_default_served_id "$mref")"
@@ -76,13 +76,27 @@ _collect_opencode_models_json() {
     [ "${#rows[@]}" -gt 0 ] && printf '%s\n' "${rows[@]}"
 }
 
+opencode_reload_best_effort() {
+    command -v opencode >/dev/null 2>&1 || return 0
+    command -v timeout >/dev/null 2>&1 || return 0
+    local status=""
+    status="$(timeout 2 opencode service status 2>/dev/null || true)"
+    case "${status,,}" in
+        *running*|*active*|*started*)
+            timeout 3 opencode reload >/dev/null 2>&1 || true
+            ;;
+    esac
+    return 0
+}
+
 opencode_sync() {
-    local sync_all=0 dry_run=0 quiet=0
+    local sync_all=0 dry_run=0 quiet=0 set_default=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            --all)     sync_all=1 ;;
-            --dry-run) dry_run=1 ;;
-            --quiet)   quiet=1 ;;
+            --all)         sync_all=1 ;;
+            --dry-run)     dry_run=1 ;;
+            --quiet)       quiet=1 ;;
+            --set-default) set_default=1 ;;
             *) warn "Opción ignorada en opencode sync: $1" ;;
         esac
         shift
@@ -106,18 +120,25 @@ opencode_sync() {
         fi
     fi
 
+    local active_id="${ACTIVE_SERVED_MODEL:-$ACTIVE_MODEL}"
+    if [ "$ACTIVE_BACKEND" = "strata" ] && [ "$active_id" = "$ACTIVE_MODEL" ] && [ -n "$ACTIVE_MODEL" ]; then
+        active_id="$(_strata_default_served_id "$ACTIVE_MODEL")"
+    fi
+
     local out
     out="$(ROWS_TXT="$rows_txt" \
         REASONING_BUDGET_LOW="${REASONING_BUDGET_LOW:-1024}" \
         REASONING_BUDGET_HIGH="${REASONING_BUDGET_HIGH:-2048}" \
         REASONING_BUDGET_XHIGH="${REASONING_BUDGET_XHIGH:-4096}" \
-        python3 - "$OPENCODE_CONFIG" "$host" "$port" "$dry_run" <<'PY'
+        python3 - "$OPENCODE_CONFIG" "$host" "$port" "$dry_run" "$set_default" "$active_id" <<'PY'
 import json, os, pathlib, sys
 
 cfg_path = pathlib.Path(sys.argv[1])
 host = sys.argv[2]
 port = sys.argv[3]
 dry_run = sys.argv[4] == "1"
+set_default = sys.argv[5] == "1"
+active_id = sys.argv[6]
 
 b_low = int(os.environ.get("REASONING_BUDGET_LOW") or 1024)
 b_high = int(os.environ.get("REASONING_BUDGET_HIGH") or 2048)
@@ -238,6 +259,10 @@ providers["asistenteiacode"] = {
     "models": models,
 }
 
+if set_default and models:
+    chosen_id = active_id if active_id in models else next(iter(models))
+    data["model"] = f"asistenteiacode/{chosen_id}"
+
 rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 if dry_run:
     print(rendered)
@@ -252,9 +277,7 @@ PY
         return 0
     fi
 
-    if command -v opencode >/dev/null 2>&1; then
-        opencode reload >/dev/null 2>&1 || true
-    fi
+    opencode_reload_best_effort
 
     if [ "$quiet" = "0" ]; then
         ok "OpenCode configurado en $OPENCODE_CONFIG (provider: asistenteiacode -> http://${host}:${port}/v1)"
@@ -321,9 +344,7 @@ if "asistenteiacode" in provs:
 else:
     print("absent")
 PY
-    if command -v opencode >/dev/null 2>&1; then
-        opencode reload >/dev/null 2>&1 || true
-    fi
+    opencode_reload_best_effort
     ok "Provider 'asistenteiacode' eliminado de $OPENCODE_CONFIG (backup en ${OPENCODE_CONFIG}.bak-asistenteiacode)"
 }
 
@@ -359,7 +380,21 @@ _opencode_desktop_missing_msg() {
 opencode_launch() {
     local mode="$1" target="${2:-}"
     shift $(( $# >= 2 ? 2 : $# )) || true
-    local extra_args=("$@")
+    local project_dir="" extra_args=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --project)
+                project_dir="${2:-}"
+                shift $(( $# >= 2 ? 2 : 1 )) ;;
+            --project=*)
+                project_dir="${1#*=}"
+                shift ;;
+            *)
+                extra_args+=("$1")
+                shift ;;
+        esac
+    done
+    [ -n "$project_dir" ] && [ -d "$project_dir" ] && cd "$project_dir" || true
 
     local desk_bin=""
     if [ "$mode" = "desktop" ]; then
@@ -411,6 +446,9 @@ opencode_launch() {
             exec "$desk_bin" "${desk_flags[@]}" "${extra_args[@]}"
         fi
         local desk_log="${TMPDIR:-/tmp}/opencode-desktop.log"
+        if ! ( : >>"$desk_log" ) 2>/dev/null; then
+            desk_log="${TMPDIR:-/tmp}/opencode-desktop-${USER:-user}.log"
+        fi
         nohup "$desk_bin" "${desk_flags[@]}" "${extra_args[@]}" >"$desk_log" 2>&1 </dev/null &
         local desk_pid=$!
         ok "OpenCode Desktop iniciado (PID $desk_pid). En la app selecciona: $model_spec"
@@ -422,11 +460,16 @@ opencode_launch() {
         return 1
     fi
 
-    log "Lanzando 'opencode $mode -m $model_spec'..."
+    local oc_flags=()
+    if [ "${ASISTENTEIACODE_OPENCODE_STANDALONE:-1}" != "0" ]; then
+        oc_flags+=(--standalone)
+    fi
+
+    log "Lanzando 'opencode ${oc_flags[*]:-} $mode -m $model_spec'..."
     case "$mode" in
-        run)  exec opencode run -m "$model_spec" "${extra_args[@]}" ;;
-        mini) exec opencode mini -m "$model_spec" "${extra_args[@]}" ;;
-        tui)  exec opencode "${extra_args[@]}" ;;
+        run)  exec opencode "${oc_flags[@]}" run -m "$model_spec" "${extra_args[@]}" ;;
+        mini) exec opencode "${oc_flags[@]}" mini -m "$model_spec" "${extra_args[@]}" ;;
+        tui)  exec opencode "${oc_flags[@]}" "${extra_args[@]}" ;;
         *)    err "Modo opencode desconocido: $mode"; return 1 ;;
     esac
 }

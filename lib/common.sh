@@ -101,6 +101,12 @@ reload_env() {
     REASONING_BUDGET_HIGH="${ASISTENTEIACODE_REASONING_BUDGET_HIGH:-$(cfg_read REASONING_BUDGET_HIGH 2048)}"
     REASONING_BUDGET_XHIGH="${ASISTENTEIACODE_REASONING_BUDGET_XHIGH:-$(cfg_read REASONING_BUDGET_XHIGH 4096)}"
     DSH_LOCAL_VISION="${ASISTENTEIACODE_DSH_VISION:-$(cfg_read DSH_LOCAL_VISION off)}"
+
+    # FreeLLMAPI (gateway local OpenAI-compatible en :3001/v1)
+    FREELLMAPI_DIR="${ASISTENTEIACODE_FREELLMAPI_DIR:-$(cfg_read FREELLMAPI_DIR "$HOME/develop/freellm")}"
+    FREELLMAPI_URL="${ASISTENTEIACODE_FREELLMAPI_URL:-$(cfg_read FREELLMAPI_URL "http://127.0.0.1:3001/v1")}"
+    FREELLMAPI_API_KEY="${ASISTENTEIACODE_FREELLMAPI_API_KEY:-$(cfg_read FREELLMAPI_API_KEY "")}"
+    FREELLMAPI_DEFAULT_MODEL="${ASISTENTEIACODE_FREELLMAPI_DEFAULT_MODEL:-$(cfg_read FREELLMAPI_DEFAULT_MODEL auto)}"
 }
 
 vision_flag_enabled() {
@@ -280,18 +286,34 @@ model_present_tabby() {
 }
 
 model_present_litert() {
-    local m="$1"
+    local m="$1" d
     [ -s "$m" ] && return 0
     [ -s "$LITERT_MODELS_DIR/$m" ] && return 0
     [ -s "$LITERT_MODELS_DIR/${m}.litertlm" ] && return 0
+    if [ -n "${EXTRA_LITERT_DIRS:-}" ]; then
+        local IFS=':'
+        for d in $EXTRA_LITERT_DIRS; do
+            [ -d "$d" ] || continue
+            [ -s "$d/$m" ] && return 0
+            [ -s "$d/${m}.litertlm" ] && return 0
+        done
+    fi
     return 1
 }
 
 resolve_litert_path() {
-    local m="$1"
+    local m="$1" d
     if [ -s "$m" ]; then echo "$m"; return 0; fi
     if [ -s "$LITERT_MODELS_DIR/$m" ]; then echo "$LITERT_MODELS_DIR/$m"; return 0; fi
     if [ -s "$LITERT_MODELS_DIR/${m}.litertlm" ]; then echo "$LITERT_MODELS_DIR/${m}.litertlm"; return 0; fi
+    if [ -n "${EXTRA_LITERT_DIRS:-}" ]; then
+        local IFS=':'
+        for d in $EXTRA_LITERT_DIRS; do
+            [ -d "$d" ] || continue
+            if [ -s "$d/$m" ]; then echo "$d/$m"; return 0; fi
+            if [ -s "$d/${m}.litertlm" ]; then echo "$d/${m}.litertlm"; return 0; fi
+        done
+    fi
     return 1
 }
 
@@ -424,13 +446,18 @@ resolve_model_spec() {
     fi
 
     if [ -z "$engine_override" ] || [ "$engine_override" = "tabby" ]; then
-        if model_present_tabby "$input"; then
+        local tabby_input="$input"
+        case "$tabby_input" in
+            "$TABBY_DIR"/models/*) tabby_input="${tabby_input#"$TABBY_DIR"/models/}" ;;
+        esac
+        if model_present_tabby "$tabby_input"; then
             local tfmt cache="Q8" split=0 threads=0 batch=0 reserve=96
-            tfmt="$(infer_tool_format "$input")"
-            if [ -f "$TABBY_DIR/models/$input/ngram_embedding.safetensors" ]; then
+            tabby_input="${tabby_input%/}"
+            tfmt="$(infer_tool_format "$tabby_input")"
+            if [ -f "$TABBY_DIR/models/$tabby_input/ngram_embedding.safetensors" ]; then
                 cache="6,4"; split=196; threads=8; batch=1; reserve=768
             fi
-            echo "tabby|${input}|8192|${cache}|no|${tfmt}|${split}|${threads}|${batch}|${reserve}||Modelo local EXL3/EXL2|"
+            echo "tabby|${tabby_input}|8192|${cache}|no|${tfmt}|${split}|${threads}|${batch}|${reserve}||Modelo local EXL3/EXL2|"
             return 0
         fi
     fi
@@ -629,8 +656,10 @@ stop_asistenteia() {
 
 stop_server() {
     load_active_state
-    if [ "${ACTIVE_BACKEND:-}" = "strata" ] && declare -F stop_strata >/dev/null 2>&1; then
-        stop_strata >/dev/null 2>&1 || true
+    if declare -F stop_strata >/dev/null 2>&1; then
+        if [ "${ACTIVE_BACKEND:-}" = "strata" ] || pgrep -f "strata-q4-lite|strata-inkling|strata.*serve" >/dev/null 2>&1; then
+            stop_strata >/dev/null 2>&1 || true
+        fi
     fi
 
     local pid="" pgid=""
@@ -644,6 +673,44 @@ stop_server() {
     if ! pgrep -f "$TABBY_DIR/main\.py" >/dev/null 2>&1; then
         _kill_pattern "$TABBY_DIR/venv/bin/python.*multiprocessing\.(spawn|resource_tracker)"
     fi
+}
+
+ensure_single_local_model_slot() {
+    local host="${1:-$HOST}" port="${2:-$PORT}" stop_asist="${3:-0}"
+
+    # 1. Detener siempre la instancia previa gestionada por asistenteiacode (aunque PID_FILE esté desfasado)
+    stop_server
+
+    # 2. Detener otros motores LLM locales residuales para asegurar un único modelo cargado en VRAM/RAM
+    if [ "${ASISTENTEIACODE_SKIP_GLOBAL_ENGINE_CLEANUP:-0}" != "1" ]; then
+        if declare -F stop_strata >/dev/null 2>&1 && pgrep -f "strata-q4-lite|strata-inkling|strata.*serve" >/dev/null 2>&1; then
+            stop_strata >/dev/null 2>&1 || true
+        fi
+        _kill_pattern "llama-server|bmoe-server|$PROJECT_DIR/server/litert_openai_server\.py|$STATE_DIR/tabby-coding\.yml"
+        if command -v ollama >/dev/null 2>&1; then
+            local m
+            while IFS= read -r m; do
+                [ -n "$m" ] || continue
+                log "Descargando modelo previo de Ollama: $m"
+                ollama stop "$m" >/dev/null 2>&1 || true
+            done < <(ollama ps 2>/dev/null | awk 'NR>1 && $1!="" {print $1}')
+        fi
+    fi
+
+    # 3. Detener AsistenteIA si ocupa GPU y se solicitó modo exclusivo
+    if asistenteia_running_on_gpu; then
+        if [ "$stop_asist" = "1" ] || [ "${ASISTENTEIACODE_AUTO_STOP_ASISTENTE:-0}" = "1" ]; then
+            log "Deteniendo AsistenteIA para liberar GPU..."
+            stop_asistenteia
+        fi
+    fi
+
+    # 4. Esperar a que el puerto objetivo quede realmente libre tras cerrar el motor anterior
+    local i
+    for i in $(seq 1 16); do
+        port_in_use "$host" "$port" || break
+        sleep 0.25
+    done
 }
 
 stop_all() {

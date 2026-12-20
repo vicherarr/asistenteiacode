@@ -16,6 +16,8 @@ source "$ROOT_DIR/lib/common.sh"
 source "$ROOT_DIR/lib/bmoe.sh"
 # shellcheck source=../lib/dsh.sh
 source "$ROOT_DIR/lib/dsh.sh"
+# shellcheck source=../lib/progress.sh
+source "$ROOT_DIR/lib/progress.sh"
 
 usage_dsh_uncensored() {
     cat <<'EOF'
@@ -161,28 +163,29 @@ if [ "$dry_run" = "1" ]; then
     exit 0
 fi
 
-_notify() {
-    local urgency="${1:-normal}" title="$2" body="$3"
-    if command -v notify-send >/dev/null 2>&1; then
-        notify-send -u "$urgency" "$title" "$body" 2>/dev/null || true
-    fi
-}
-
 mkdir -p "$HOME/.local/share/dsh"
 launcher_log="$HOME/.local/share/dsh/uncensored-launcher.log"
 
 if [ "$needs_start" = "1" ]; then
     if ! model_present_llama "$mref"; then
         err "Falta el modelo '$mref' en $BMOE_MODELS_DIR (descárgalo con: asistenteiacode pull-bmoe $preset)."
-        [ ! -t 1 ] && _notify critical "DSH Uncensored: falta modelo" "Falta $mref en $BMOE_MODELS_DIR"
+        dsh_progress_fail "DeepSeek Harness Uncensored: falta modelo" "Falta '$mref' en $BMOE_MODELS_DIR"
         exit 1
     fi
-    [ ! -t 1 ] && _notify normal "DSH Uncensored" "Arrancando $preset ($((ctx / 1024))K, CUDA0)..."
+fi
+
+if [ "$needs_start" = "1" ] \
+    || { { [ "$ui_mode" = "desktop" ] || [ "$ui_mode" = "web" ]; } && ! ss -ltn 2>/dev/null | grep -q ':3080 '; }; then
+    dsh_progress_start "DeepSeek Harness · Uncensored" "Preparando $preset ($((ctx / 1024))K, CUDA0)..." 8
+fi
+
+if [ "$needs_start" = "1" ]; then
     if ! ASISTENTEIACODE_BMOE_VISION="$bmoe_vis" \
          ASISTENTEIACODE_DSH_VISION="$dsh_vis_env" \
          ASISTENTEIACODE_BMOE_CACHE_FLOOR_MB="$ram_floor" \
          ASISTENTEIACODE_BMOE_CACHE_CEIL_MB="$ram_ceil" \
          ASISTENTEIACODE_BMOE_DEVICE_HEADROOM_MB="$vram_headroom" \
+         dsh_progress_run_logged 15 78 "Cargando $preset ($((ctx / 1024))K, CUDA0)..." "$launcher_log" -- \
              "$SCRIPT_DIR/asistenteiacode" start "$preset" \
                  --engine bmoe \
                  --ctx "$ctx" \
@@ -190,14 +193,17 @@ if [ "$needs_start" = "1" ]; then
                  --effort "$effort" \
                  --mtp off \
                  "$vis_flag" \
-                 --dsh >> "$launcher_log" 2>&1; then
-        err_tail="$(tail -n 6 "$launcher_log" 2>/dev/null | tr '\n' ' ' | cut -c1-220)"
-        [ ! -t 1 ] && _notify critical "DSH Qwen4 Uncensored: error" "${err_tail:-Revisa $launcher_log}"
+                 --dsh; then
+        dsh_progress_fail "DeepSeek Harness Uncensored: error" "Error arrancando $preset. Revisa $launcher_log" "$launcher_log"
         err "Error arrancando $preset. Revisa $launcher_log"
         exit 1
     fi
 else
-    "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet "$vis_flag" || exit 1
+    dsh_progress_step 75 "Sincronizando perfil ${profile}..."
+    if ! "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet "$vis_flag"; then
+        dsh_progress_fail "DeepSeek Harness Uncensored: error" "No se pudo sincronizar el perfil $profile."
+        exit 1
+    fi
 fi
 
 [ -d "$target_dir" ] && cd "$target_dir"
@@ -205,25 +211,11 @@ fi
 dsh_bin="${ASISTENTEIACODE_DSH_BIN:-dsh}"
 if [ "$ui_mode" = "desktop" ] || [ "$ui_mode" = "web" ]; then
     dsh_log="$HOME/.local/share/dsh/uncensored-${profile}.log"
-    if ! ss -ltn 2>/dev/null | grep -q ':3080 ' \
-        && ! pgrep -f "dsh.*--profile ${profile}" >/dev/null 2>&1; then
-        : > "$dsh_log"
-        setsid "$dsh_bin" --profile "$profile" --no-open "${dsh_args[@]}" >> "$dsh_log" 2>&1 </dev/null &
-    fi
-    dsh_url=""
-    i=0
-    while [ "$i" -lt 30 ]; do
-        dsh_url="$(grep -oE 'http://127\.0\.0\.1:3080/\?token=[^[:space:]]+' "$dsh_log" 2>/dev/null | tail -n 1 || true)"
-        [ -n "$dsh_url" ] && curl -sfL --max-time 1 "$dsh_url" >/dev/null 2>&1 && break
-        sleep 0.5
-        i=$((i + 1))
-    done
-    [ -n "$dsh_url" ] || dsh_url="http://127.0.0.1:3080"
-    if [ "$ui_mode" = "desktop" ] && command -v omarchy-launch-webapp >/dev/null 2>&1; then
-        exec omarchy-launch-webapp "$dsh_url"
-    else
-        exec xdg-open "$dsh_url"
-    fi
+    dsh_progress_launch_and_wait 80 98 "$profile" "$dsh_bin" "$dsh_log" "Iniciando interfaz $profile (:3080)..." -- "${dsh_args[@]}" || exit 1
+    prefer_webapp=0
+    [ "$ui_mode" = "desktop" ] && prefer_webapp=1
+    dsh_progress_open_url "$prefer_webapp" "$DSH_READY_URL"
 fi
 
+dsh_progress_done
 exec "$dsh_bin" --profile "$profile" "${dsh_args[@]}"

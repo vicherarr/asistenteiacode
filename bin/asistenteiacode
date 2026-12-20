@@ -22,6 +22,8 @@ source "$ROOT_DIR/lib/bmoe.sh"
 source "$ROOT_DIR/lib/opencode.sh"
 # shellcheck source=../lib/dsh.sh
 source "$ROOT_DIR/lib/dsh.sh"
+# shellcheck source=../lib/freellm.sh
+source "$ROOT_DIR/lib/freellm.sh"
 
 usage() {
     cat <<'EOF'
@@ -35,6 +37,7 @@ Uso:
   asistenteiacode status
   asistenteiacode logs [-f]
   asistenteiacode models
+  asistenteiacode ui                   Abre el gestor visual GTK4/Libadwaita de modelos (ia-models)
   asistenteiacode effort [off|low|high|xhigh]
   asistenteiacode strata [--tui|--mini|--run|--desktop] [--effort LVL] [args...]
   asistenteiacode strata-desktop [--effort LVL] [--fg] [args...]
@@ -42,6 +45,7 @@ Uso:
   asistenteiacode tabby-desktop [--effort LVL] [--ctx N] [--cache Q8|Q6|Q4] [--fg] [args...]
   asistenteiacode opencode [sync|run|mini|tui|desktop|status|remove|<preset>] [args...]
   asistenteiacode dsh [sync|status] [args...]
+  asistenteiacode freellm [start|stop|restart|logs|status|test|sync|dsh|opencode|remove] [args...]   Gateway de proveedores gratuitos (:3001/v1)
   asistenteiacode bench [preset1 preset2 ...] [--ctx N] [--effort LVL] [--recall-tokens N] [--agentic] [--budget N]
   asistenteiacode install-llama [--backend cuda|vulkan|cpu] [--cuda 13.5|12.8] [--tag latest|bXXXX]
   asistenteiacode install-strata
@@ -68,9 +72,13 @@ Opciones de start/restart:
   --ram-reserve GiB    RAM reservada al sistema al usar Strata (defecto: 4.0 GiB en 15 GiB RAM)
   --backend gpu|cpu    Backend para modelos LiteRT (.litertlm)
   --opencode           Sincroniza ~/.config/opencode/opencode.json al arrancar
+  --opencode-default   Sincroniza OpenCode y fija este modelo como defecto en opencode.json
   --dsh                Sincroniza ~/.dsh/settings.yaml al arrancar
   --fg                 Ejecuta en primer plano (logs directos en terminal)
   --stop-asistente     Detiene AsistenteIA si está ocupando la GPU/puerto
+
+Ayuda por comando: añade 'help' al final de cualquier orden para ver la ayuda de ese
+comando (ej.: asistenteiacode start help, asistenteiacode freellm sync help).
 EOF
 }
 
@@ -139,7 +147,7 @@ cmd_models() {
 
 cmd_start() {
     local target="" engine_override=""
-    local host="$HOST" port="$PORT" effort="$DEFAULT_EFFORT" fg=0 sync_oc=0 sync_dsh=0 stop_asist=0
+    local host="$HOST" port="$PORT" effort="$DEFAULT_EFFORT" fg=0 sync_oc=0 sync_oc_default=0 sync_dsh=0 stop_asist=0
     local ctx_ovr="" cache_ovr="" split_ovr="" litert_be_ovr="" mtp_ovr="" vis_ovr="" ram_keep="$STRATA_RAM_KEEP_GIB"
 
     while [ "$#" -gt 0 ]; do
@@ -182,6 +190,7 @@ cmd_start() {
             --backend)         litert_be_ovr="${2:-gpu}"; shift 2 ;;
             --backend=*)       litert_be_ovr="${1#*=}"; shift ;;
             --opencode)        sync_oc=1; shift ;;
+            --opencode-default) sync_oc=1; sync_oc_default=1; shift ;;
             --dsh)             sync_dsh=1; shift ;;
             --fg)              fg=1; shift ;;
             --stop-asistente)  stop_asist=1; shift ;;
@@ -202,6 +211,19 @@ cmd_start() {
     if [ -n "$engine_override" ] && ! validate_backend "$engine_override"; then
         err "Motor inválido: '$engine_override'. Valores válidos: strata | bmoe | llama | tabby | litert"
         return 1
+    fi
+
+    if [ -f "$target" ]; then
+        local ext_dir
+        ext_dir="$(cd "$(dirname "$target")" && pwd)"
+        case ":${EXTRA_GGUF_DIRS:-}:" in
+            *":${ext_dir}:"*) ;;
+            *) export EXTRA_GGUF_DIRS="${EXTRA_GGUF_DIRS:+${EXTRA_GGUF_DIRS}:}${ext_dir}" ;;
+        esac
+        case ":${EXTRA_LITERT_DIRS:-}:" in
+            *":${ext_dir}:"*) ;;
+            *) export EXTRA_LITERT_DIRS="${EXTRA_LITERT_DIRS:+${EXTRA_LITERT_DIRS}:}${ext_dir}" ;;
+        esac
     fi
 
     local spec
@@ -265,24 +287,39 @@ cmd_start() {
     fi
     case "$ctx" in ''|*[!0-9]*) err "Contexto inválido: '$ctx'"; return 1 ;; esac
 
-    # Parar instancia previa de asistenteiacode si estaba arriba.
-    if server_pid >/dev/null 2>&1 || [ "${ACTIVE_BACKEND:-}" = "strata" ] || server_up "$host" "$port"; then
-        load_active_state
-        if server_pid >/dev/null 2>&1 || [ "${ACTIVE_BACKEND:-}" = "strata" ]; then
-            log "Deteniendo servidor previo de asistenteiacode..."
-            stop_server
+    # Bloqueo atómico por directorio para serializar arranques sin heredar FDs a daemons setsid.
+    mkdir -p "$STATE_DIR"
+    local start_lock_dir="$STATE_DIR/start.lock.d"
+    local lock_acquired=0 lock_wait=0 holder_pid=""
+    while [ "$lock_wait" -lt 120 ]; do
+        if mkdir "$start_lock_dir" 2>/dev/null; then
+            printf '%s\n' "$$" > "$start_lock_dir/pid"
+            lock_acquired=1
+            break
         fi
+        holder_pid="$(cat "$start_lock_dir/pid" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [ -n "$holder_pid" ] && ! kill -0 "$holder_pid" 2>/dev/null; then
+            rm -rf "$start_lock_dir" 2>/dev/null || true
+            continue
+        fi
+        [ "$lock_wait" -eq 0 ] && log "Esperando a que finalice otro cambio de modelo en curso${holder_pid:+ (PID $holder_pid)}..."
+        sleep 0.5
+        lock_wait=$((lock_wait + 1))
+    done
+    if [ "$lock_acquired" != "1" ]; then
+        err "Otro proceso de asistenteiacode start sigue bloqueando el arranque tras 60s."
+        return 1
     fi
+    _release_start_lock() {
+        rm -rf "$start_lock_dir" 2>/dev/null || true
+    }
 
-    # Comprobar si AsistenteIA está usando GPU/puerto.
-    if asistenteia_running_on_gpu; then
-        if [ "$stop_asist" = "1" ]; then
-            log "Deteniendo AsistenteIA para liberar GPU..."
-            stop_asistenteia
-        elif [ "$be" != "litert" ] || [ "$litert_be" = "gpu" ]; then
-            warn "AsistenteIA parece estar activo en la GPU (8 GiB VRAM)."
-            warn "Si falla por memoria insuficiente, páralo con 'asistenteia stop' o usa '--stop-asistente'."
-        fi
+    # Garantizar un único modelo local cargado simultáneamente: detener cualquier motor previo.
+    ensure_single_local_model_slot "$host" "$port" "$stop_asist"
+
+    if asistenteia_running_on_gpu && { [ "$be" != "litert" ] || [ "$litert_be" = "gpu" ]; }; then
+        warn "AsistenteIA parece estar activo en la GPU (8 GiB VRAM)."
+        warn "Si falla por memoria insuficiente, páralo con 'asistenteia stop' o usa '--stop-asistente'."
     fi
 
     if [ "$be" != "litert" ] || [ "$litert_be" = "gpu" ]; then
@@ -293,6 +330,7 @@ cmd_start() {
     fi
 
     if port_in_use "$host" "$port"; then
+        _release_start_lock
         err "El puerto ${host}:${port} ya está en uso."
         return 1
     fi
@@ -302,39 +340,49 @@ cmd_start() {
 
     save_active_state "$be" "$mref" "$pkey" "$host" "$port" "$ctx" "$effort" "$tools_ok" "$cache" "$split" "$litert_be" "$mref" "$mtp" "$vis"
 
+    [ "$fg" = "1" ] && _release_start_lock
+
+    local start_rc=0
     case "$be" in
         tabby)
             start_tabby "$mref" "$host" "$port" "$ctx" "$cache" "$vis" \
-                "$tfmt" "$effort" "$split" "$threads" "$batch" "$res" "$fg" || return 1
+                "$tfmt" "$effort" "$split" "$threads" "$batch" "$res" "$fg" || start_rc=$?
             ;;
         litert)
-            start_litert "$mref" "$host" "$port" "$ctx" "$litert_be" "$fg" || return 1
+            start_litert "$mref" "$host" "$port" "$ctx" "$litert_be" "$fg" || start_rc=$?
             ;;
         llama)
             start_llama "$mref" "$host" "$port" "$ctx" "$cache" "$effort" \
-                "$split" "$threads" "$batch" "$mtp" "$fg" || return 1
+                "$split" "$threads" "$batch" "$mtp" "$fg" || start_rc=$?
             ;;
         strata)
             start_strata "$mref" "$host" "$port" "$ctx" "$cache" "$effort" \
-                "$mtp" "$ram_keep" "$fg" "$strata_vram_res" "$strata_chunk" "$strata_vis" || return 1
+                "$mtp" "$ram_keep" "$fg" "$strata_vram_res" "$strata_chunk" "$strata_vis" || start_rc=$?
             ;;
         bmoe)
             if [ "$vis" = "no" ]; then
                 ASISTENTEIACODE_BMOE_VISION="off" \
                     start_bmoe "$mref" "$host" "$port" "$ctx" "$cache" "$effort" \
-                    "$mtp" "$fg" "$vis" || return 1
+                    "$mtp" "$fg" "$vis" || start_rc=$?
             else
                 start_bmoe "$mref" "$host" "$port" "$ctx" "$cache" "$effort" \
-                    "$mtp" "$fg" "$vis" || return 1
+                    "$mtp" "$fg" "$vis" || start_rc=$?
             fi
             ;;
         *)
+            _release_start_lock
             err "Backend no soportado: $be"
             return 1
             ;;
     esac
+    _release_start_lock
+    [ "$start_rc" -eq 0 ] || return "$start_rc"
 
-    opencode_auto_sync_if_configured "$sync_oc"
+    if [ "$sync_oc_default" = "1" ]; then
+        opencode_sync --all --set-default --quiet || warn "No se pudo sincronizar opencode.json automáticamente."
+    else
+        opencode_auto_sync_if_configured "$sync_oc"
+    fi
     if [ "$sync_dsh" = "1" ]; then
         if [ "$dsh_wants_vision" = "1" ] && [ "$vis" = "yes" ]; then
             dsh_sync --quiet --vision || true
@@ -731,9 +779,189 @@ cmd_strata_opencode() {
     _cmd_backend_opencode strata "$@"
 }
 
+# Ayuda por comando: `asistenteiacode <comando> [subcomando] help`
+# (se muestra cuando la última palabra de la orden es `help`).
+cmd_command_help() {
+    local cmd="${1:-}"
+    shift || true
+    case "$cmd" in
+        start)
+            cat <<'EOF'
+asistenteiacode start [preset|modelo] [opciones]
+Arranca el servidor LLM local (OpenAI-compatible, 127.0.0.1:5050 por defecto) con el
+preset o modelo indicado. Sin argumentos usa el último preset activo.
+Opciones principales:
+  --engine strata|bmoe|llama|tabby|litert   Fuerza el motor
+  --port N / --host IP                      Puerto y host de escucha
+  --ctx N / --cache MODE                    Contexto máximo y caché KV
+  --effort off|low|high|xhigh / --thinking on|off   Nivel de razonamiento
+  --opencode / --dsh                        Sincroniza OpenCode / DeepSeek Harness al arrancar
+  --fg                                      Primer plano (logs en la terminal)
+Ejemplos: asistenteiacode start qwen4
+          asistenteiacode start strata-qwen4 --ctx 65536 --effort high
+EOF
+            ;;
+        stop)
+            cat <<'EOF'
+asistenteiacode stop [--all]
+Detiene el servidor LLM local. Con --all detiene además procesos y modelos auxiliares
+(equivale a stop-all).
+EOF
+            ;;
+        stop-all)
+            cat <<'EOF'
+asistenteiacode stop-all [--opencode]
+Detiene el servidor local, AsistenteIA, TabbyAPI, llama.cpp, Strata, BigMoeOnEdge y los
+modelos de Ollama. Con --opencode intenta cerrar OpenCode también.
+EOF
+            ;;
+        restart)
+            cat <<'EOF'
+asistenteiacode restart [preset|modelo] [opciones]
+Detiene el servidor y lo vuelve a arrancar con las mismas opciones y presets que 'start'.
+EOF
+            ;;
+        status)
+            cat <<'EOF'
+asistenteiacode status
+Muestra si el servidor local está arriba y su estado: preset/backend/modelo activos,
+puerto, contexto, effort, GPU y RAM.
+EOF
+            ;;
+        logs)
+            cat <<'EOF'
+asistenteiacode logs [-f] [N]
+Muestra las últimas N líneas del log del servidor local (60 por defecto).
+Con -f lo sigue en vivo.
+EOF
+            ;;
+        models|list)
+            cat <<'EOF'
+asistenteiacode models
+Lista los presets curados (motor, modelo, si está descargado) y los modelos locales
+detectados en llama.cpp, TabbyAPI, LiteRT y Strata.
+EOF
+            ;;
+        ui|gui)
+            cat <<'EOF'
+asistenteiacode ui
+Abre el gestor visual GTK4/Libadwaita de modelos (ia-models).
+EOF
+            ;;
+        effort)
+            cat <<'EOF'
+asistenteiacode effort [off|low|high|xhigh]
+Consulta o cambia el nivel de razonamiento (effort) por defecto del servidor local.
+EOF
+            ;;
+        strata|strata-desktop|tabby|tabby-desktop)
+            case "$cmd" in
+                *-desktop) _cmd_backend_opencode "${cmd%-desktop}" --desktop --help ;;
+                *)         _cmd_backend_opencode "$cmd" --help ;;
+            esac
+            ;;
+        opencode)
+            cat <<'EOF'
+asistenteiacode opencode [sync|status|remove|run|mini|tui|desktop|<preset>] [args...]
+Sincroniza OpenCode (~/.config/opencode/opencode.json) con los modelos del servidor
+local y lo lanza apuntando al modelo activo.
+  sync    Actualiza opencode.json con los modelos del servidor
+  status  Muestra la configuración actual de OpenCode
+  remove  Quita la configuración de asistenteiacode de OpenCode
+  run|mini|tui|desktop   Lanza OpenCode con ese modo
+Ejemplo: asistenteiacode opencode sync
+EOF
+            ;;
+        dsh)
+            cat <<'EOF'
+asistenteiacode dsh [sync|status]
+  sync    Actualiza ~/.dsh/settings.yaml con el provider y los modelos del servidor local
+  status  Muestra la configuración actual de DeepSeek Harness
+EOF
+            ;;
+        freellm)
+            freellm_usage
+            ;;
+        bench)
+            cat <<'EOF'
+asistenteiacode bench [preset1 preset2 ...] [--ctx N] [--effort LVL] [--recall-tokens N] [--agentic] [--budget N]
+Ejecuta el benchmark de programación sobre el servidor activo o sobre los presets
+indicados (los arranca uno a uno) y compara resultados.
+EOF
+            ;;
+        install-llama|upgrade-llama)
+            cat <<'EOF'
+asistenteiacode install-llama [--backend cuda|vulkan|cpu] [--cuda 13.5|12.8] [--tag latest|bXXXX]
+Instala o actualiza llama.cpp (backend CUDA, Vulkan o CPU).
+EOF
+            ;;
+        install-strata|upgrade-strata)
+            cat <<'EOF'
+asistenteiacode install-strata
+Instala o actualiza Strata (motor de inferencia para Qwen4 opt).
+EOF
+            ;;
+        install-bmoe|upgrade-bmoe)
+            cat <<'EOF'
+asistenteiacode install-bmoe [--cuda|--no-cuda] [--tag latest|vX.Y.Z]
+Instala o actualiza BigMoeOnEdge.
+EOF
+            ;;
+        pull)
+            cat <<'EOF'
+asistenteiacode pull <repo_hf> [rama_bpw]
+Descarga un modelo ExL3/BPW desde HuggingFace para usarlo con TabbyAPI.
+EOF
+            ;;
+        pull-gguf)
+            cat <<'EOF'
+asistenteiacode pull-gguf <repo_hf> [cuantizacion]
+Descarga un GGUF desde HuggingFace para llama.cpp.
+EOF
+            ;;
+        pull-bmoe)
+            cat <<'EOF'
+asistenteiacode pull-bmoe [bmoe-qwen4|...] [--no-mmproj]
+Descarga un modelo BigMoeOnEdge desde HuggingFace.
+EOF
+            ;;
+        upgrade-exllama)
+            cat <<'EOF'
+asistenteiacode upgrade-exllama
+Actualiza ExLlamaV2/ExLlamaV3 dentro del entorno de TabbyAPI.
+EOF
+            ;;
+        ide)
+            cat <<'EOF'
+asistenteiacode ide [opencode|aider|continue|cline|curl]
+Imprime la configuración (base URL, API key y modelo) para conectar cada IDE o cliente
+al servidor local, o una orden curl de ejemplo.
+EOF
+            ;;
+        help|usage|-h|--help)
+            usage
+            ;;
+        *)
+            err "No hay ayuda para '$cmd'."
+            usage
+            return 1
+            ;;
+    esac
+}
+
 main() {
     local cmd="${1:-help}"
     shift || true
+
+    # `asistenteiacode <comando> [subcomando] help`: ayuda específica del comando
+    # cuando la última palabra de la orden es 'help' (p. ej. `start help`).
+    if [ "$#" -gt 0 ] && [ "${!#}" = "help" ]; then
+        local help_args=("$@")
+        unset 'help_args[${#help_args[@]}-1]'
+        cmd_command_help "$cmd" "${help_args[@]}"
+        return 0
+    fi
+
     case "$cmd" in
         start)           cmd_start "$@" ;;
         stop)
@@ -753,6 +981,7 @@ main() {
                 tail -n "${1:-60}" "$LOG_FILE" 2>/dev/null || echo "(sin log en $LOG_FILE)"
             fi ;;
         models|list)     cmd_models ;;
+        ui|gui)          exec "$SCRIPT_DIR/ia-models" "$@" ;;
         effort)          cmd_effort "$@" ;;
         bench)           cmd_bench "$@" ;;
         strata)          _cmd_backend_opencode strata "$@" ;;
@@ -796,6 +1025,23 @@ main() {
                 *)
                     err "Subcomando dsh desconocido: $sub (usa: sync|status)"
                     return 1 ;;
+            esac ;;
+        freellm)
+            local sub="${1:-sync}"
+            [ "$#" -gt 0 ] && shift
+            case "$sub" in
+                start)    freellm_start ;;
+                stop)     freellm_stop ;;
+                restart)  freellm_restart ;;
+                logs)     freellm_logs "$@" ;;
+                sync)     freellm_sync "$@" ;;
+                status)   freellm_status ;;
+                test)     freellm_test "$@" ;;
+                remove)   freellm_remove ;;
+                dsh)      freellm_launch_dsh "$@" ;;
+                opencode) freellm_launch_opencode "$@" ;;
+                help|-h|--help) freellm_usage ;;
+                *)        freellm_usage; err "Subcomando freellm desconocido: $sub"; return 1 ;;
             esac ;;
         -h|--help|help)  usage ;;
         *)               err "Comando desconocido: $cmd"; usage; return 1 ;;

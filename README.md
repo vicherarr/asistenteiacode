@@ -140,6 +140,54 @@ asistenteiacode opencode run llama-qwen3.6 -- "revisa los tests de este repo"
 
 ---
 
+## FreeLLMAPI — proveedores gratuitos en la nube (`:3001/v1`)
+
+`asistenteiacode` también puede usar **FreeLLMAPI** (https://github.com/tashfeenahmed/freellmapi):
+un gateway local OpenAI-compatible que reparte cada petición entre decenas de proveedores
+con cuota gratuita (Google AI Studio, Groq, OVH, Kilo, AI Horde…), con failover automático.
+
+1. Arranca el gateway (se puede lanzar desde cualquier sitio; el lanzador está en la carpeta del proyecto):
+   ```bash
+   freellm-local                               # lanzador directo (start|stop|restart|status|logs)
+   asistenteiacode freellm start               # equivalente desde asistenteiacode
+   # API en http://localhost:3001/v1 · panel en http://localhost:5173
+   ```
+2. Rellena en `.env` su unified API key (y opcionalmente la URL):
+   ```env
+   FREELLMAPI_DIR=/home/victor/develop/freellm
+   FREELLMAPI_URL=http://127.0.0.1:3001/v1
+   FREELLMAPI_API_KEY=freellmapi-...
+   FREELLMAPI_DEFAULT_MODEL=auto
+   ```
+3. Sincroniza el catálogo (añade el provider `freellmapi` con los modelos listos a DSH y OpenCode):
+   ```bash
+   asistenteiacode freellm sync          # añade/actualiza el provider (default sin cambios)
+   asistenteiacode freellm sync --set-default   # además lo deja como modelo por defecto
+   ```
+4. Úsalo:
+   ```bash
+   asistenteiacode freellm status              # estado del gateway + config DSH/OpenCode
+   asistenteiacode freellm test [modelo]       # chat de prueba (muestra X-Routed-Via)
+   dsh-freellm                                 # DeepSeek Harness usando FreeLLMAPI
+   dsh-freellm --model qwen3.8-27b             # con un modelo concreto del catálogo
+   opencode-freellm                            # OpenCode mini con freellmapi/auto
+   opencode-freellm run --project ~/mi-app -- "arregla los tests"
+   opencode run -m freellmapi/auto "explica este repo"   # directo, sin sincronizar
+   asistenteiacode freellm remove              # quitar el provider de DSH y OpenCode
+   ```
+
+Los modelos disponibles salen de `GET /v1/models?available=true` del propio FreeLLMAPI, así que
+al añadir/quitar claves de proveedor (en el panel de FreeLLMAPI) basta repetir
+`asistenteiacode freellm sync` para refrescar DSH y OpenCode. El catálogo incluye además los
+pseudo-modelos `auto`, `auto:fast`, `auto:smart`, `auto:reliable`, `auto:balanced` y `fusion`.
+
+> Nota: `dsh-freellm` fija `freellmapi/<modelo>` como modelo por defecto de DSH (igual que
+> `dsh sync` hace con el modelo local). Para volver al modelo local: `asistenteiacode dsh sync`.
+> Los ficheros de DSH y OpenCode se escriben con permisos `600` porque contienen la unified key,
+> y se guardan backups `*.bak-freellm` antes de cada sincronización.
+
+---
+
 ## Opciones útiles de `start`
 
 ```bash

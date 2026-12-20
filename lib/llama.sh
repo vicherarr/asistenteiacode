@@ -154,7 +154,7 @@ PY
                 fi
                 ;;
         esac
-    done < <(find "$tmp_dir" -type f -o -type l -print0 2>/dev/null)
+    done < <(find "$tmp_dir" \( -type f -o -type l \) -print0 2>/dev/null)
 
     # Algunos tarballs traen symlinks .so junto a los binarios; también los conservamos en lib/.
     rm -rf "$tmp_dir"
@@ -367,13 +367,17 @@ start_llama() {
     local ld_path
     ld_path="$(llama_ld_library_path)"
 
+    # llama.cpp carga los backends dinámicos (libggml-cuda.so, libggml-cpu-*.so) desde el cwd;
+    # ejecutar desde $LLAMA_DIR/lib garantiza usar CUDA aunque el proyecto esté en otro directorio.
+    local lib_dir="$LLAMA_DIR/lib"
     if [ "$fg" = "1" ]; then
         log "Arrancando llama.cpp en primer plano ($model_id en http://$host:$port/v1)..."
+        cd "$lib_dir" 2>/dev/null || true
         LD_LIBRARY_PATH="$ld_path" exec "$bin" "${args[@]}"
     fi
 
     log "Arrancando llama.cpp ($model_id, ctx=$ctx, kv=$(_llama_norm_kv "$cache"), effort=$effort, n-cpu-moe=$cpu_split)..."
-    LD_LIBRARY_PATH="$ld_path" setsid "$bin" "${args[@]}" >"$LOG_FILE" 2>&1 < /dev/null &
+    LD_LIBRARY_PATH="$ld_path" setsid bash -c 'cd "$1" 2>/dev/null || true; shift; exec "$@"' bash "$lib_dir" "$bin" "${args[@]}" >"$LOG_FILE" 2>&1 < /dev/null &
     local pid=$!
     local pgid
     pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || echo "$pid")"

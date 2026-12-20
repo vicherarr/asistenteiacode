@@ -26,6 +26,7 @@ Secciones disponibles:
   studios     Solo lanzadores por perfil (dsh-bmoe, dsh-android, game-studio, cad-studio)
   server      Solo control del servidor local (asistenteiacode)
   opencode    Solo atajos de OpenCode
+  freellm     Gateway de proveedores gratuitos (FreeLLMAPI) con DSH y OpenCode
   --status    Muestra también el estado en vivo de asistenteiacode
 EOF
 }
@@ -35,7 +36,7 @@ show_status=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        all|uncensored|studios|server|opencode) section="$1"; shift ;;
+        all|uncensored|studios|server|opencode|freellm) section="$1"; shift ;;
         --status|-s) show_status=1; shift ;;
         -h|--help) usage_ia_help; exit 0 ;;
         *) printf 'Opción desconocida: %s\n\n' "$1" >&2; usage_ia_help >&2; exit 1 ;;
@@ -73,6 +74,7 @@ print_server() {
     cat <<EOF
   ${C_GREEN}asistenteiacode status${C_RESET}           Estado del servidor, modelo activo, VRAM y RAM
   ${C_GREEN}asistenteiacode models${C_RESET}           Lista presets y modelos locales descargados
+  ${C_GREEN}ia-models${C_RESET} / ${C_GREEN}asistenteiacode ui${C_RESET}   Gestor visual GTK4 para ver, descargar, borrar y usar modelos
   ${C_GREEN}asistenteiacode start <preset> [--dsh] [--effort LVL] [--vision|--no-vision]${C_RESET}
   ${C_GREEN}asistenteiacode stop${C_RESET} / ${C_GREEN}stop-all${C_RESET}  Detiene el servidor o libera toda la GPU/RAM
   ${C_GREEN}asistenteiacode effort <off|low|high|xhigh>${C_RESET}   Cambia razonamiento por defecto
@@ -89,6 +91,20 @@ print_opencode() {
 EOF
 }
 
+print_freellm() {
+    print_header "5. FreeLLMAPI — proveedores gratuitos en la nube (:3001/v1)"
+    cat <<EOF
+  ${C_GREEN}freellm-local${C_RESET}                            Lanzador directo (start|stop|restart|status|logs)
+  ${C_GREEN}asistenteiacode freellm start${C_RESET} / ${C_GREEN}stop${C_RESET} / ${C_GREEN}restart${C_RESET}   Control del gateway
+  ${C_GREEN}asistenteiacode freellm status${C_RESET}        Ver gateway, modelos listos y config de DSH/OpenCode
+  ${C_GREEN}asistenteiacode freellm test [modelo]${C_RESET}  Enviar un chat de prueba (muestra X-Routed-Via)
+  ${C_GREEN}asistenteiacode freellm sync${C_RESET}          Añadir/actualizar provider freellmapi en DSH y OpenCode
+  ${C_GREEN}dsh-freellm [--model ID]${C_RESET}            Sincroniza DSH y lo abre usando FreeLLMAPI por defecto
+  ${C_GREEN}opencode-freellm [mini|run|tui|desktop]${C_RESET}  Sincroniza OpenCode y lo abre con -m freellmapi/auto
+  ${C_DIM}Los lanzadores arrancan el gateway solos si no está corriendo.${C_RESET}
+EOF
+}
+
 printf '%sComandos IA locales%s %s(accesibles desde cualquier directorio · alias: dsh-help)%s\n\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
 
 case "$section" in
@@ -96,11 +112,13 @@ case "$section" in
     studios)    print_studios ;;
     server)     print_server ;;
     opencode)   print_opencode ;;
+    freellm)    print_freellm ;;
     all)
         print_uncensored; echo
         print_studios; echo
         print_server; echo
-        print_opencode
+        print_opencode; echo
+        print_freellm
         ;;
 esac
 

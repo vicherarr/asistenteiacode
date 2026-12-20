@@ -19,6 +19,8 @@ source "$ROOT_DIR/lib/strata.sh"
 source "$ROOT_DIR/lib/bmoe.sh"
 # shellcheck source=../lib/dsh.sh
 source "$ROOT_DIR/lib/dsh.sh"
+# shellcheck source=../lib/progress.sh
+source "$ROOT_DIR/lib/progress.sh"
 
 usage_dsh_android() {
     cat <<'EOF'
@@ -54,6 +56,8 @@ Opciones:
   --emu             Arranca el emulador con ventana gráfica (QT_QPA_PLATFORM=xcb)
   --headless        Arranca el emulador sin ventana (ahorra ~740 MiB VRAM)
   --no-emu          No arranca el emulador automáticamente (defecto)
+  --external-llm | --no-llm
+                    No reinicia asistenteiacode; usa el modelo actualmente activo en :5050
   --webapp          Modo escritorio: ejecuta dsh en segundo plano y abre la ventana webapp (:3080)
   --web             Modo web navegador: ejecuta dsh en segundo plano y abre :3080 en el navegador
   --dry-run         Muestra el plan de arranque sin modificar ni lanzar procesos
@@ -69,6 +73,7 @@ avd="medium_phone"
 emu_mode="none"
 webapp=0
 web_browser=0
+skip_llm=0
 dry_run=0
 dsh_args=()
 
@@ -101,6 +106,7 @@ while [ "$#" -gt 0 ]; do
         --emu)          emu_mode="gui"; shift ;;
         --headless)     emu_mode="headless"; shift ;;
         --no-emu)       emu_mode="none"; shift ;;
+        --no-llm|--external-llm) skip_llm=1; shift ;;
         --webapp)       webapp=1; web_browser=0; shift ;;
         --web)          web_browser=1; webapp=0; shift ;;
         --dry-run)      dry_run=1; shift ;;
@@ -139,42 +145,53 @@ fi
 
 load_active_state
 needs_start=0
-if ! server_up "$HOST" "$PORT" \
-    || [ "${ACTIVE_BACKEND:-}" != "$be" ] \
-    || [ "${ACTIVE_MODEL:-}" != "$mref" ] \
-    || [ "${ACTIVE_CTX:-0}" != "$ctx" ] \
-    || { [ -n "${ACTIVE_VISION:-}" ] && [ "${ACTIVE_VISION}" != "$effective_vision" ]; } \
-    || { [ -n "$effort_ovr" ] && [ "${ACTIVE_EFFORT:-}" != "$effort_ovr" ]; }; then
-    needs_start=1
+if [ "$skip_llm" = "0" ]; then
+    if ! server_up "$HOST" "$PORT" \
+        || [ "${ACTIVE_BACKEND:-}" != "$be" ] \
+        || [ "${ACTIVE_MODEL:-}" != "$mref" ] \
+        || [ "${ACTIVE_CTX:-0}" != "$ctx" ] \
+        || { [ -n "${ACTIVE_VISION:-}" ] && [ "${ACTIVE_VISION}" != "$effective_vision" ]; } \
+        || { [ -n "$effort_ovr" ] && [ "${ACTIVE_EFFORT:-}" != "$effort_ovr" ]; }; then
+        needs_start=1
+    fi
 fi
 
 if [ "$dry_run" = "1" ]; then
-    echo "preset=$preset backend=$be ctx=$ctx cache=$effective_cache effort=$effort vision=$effective_vision ram_keep=$strata_ram_keep vram_reserve=$strata_vram_res dsh_model=$dsh_model avd=$avd emu_mode=$emu_mode webapp=$webapp web=$web_browser needs_start=$needs_start profile=android-studio"
+    echo "preset=$preset backend=$be ctx=$ctx cache=$effective_cache effort=$effort vision=$effective_vision ram_keep=$strata_ram_keep vram_reserve=$strata_vram_res dsh_model=$dsh_model avd=$avd emu_mode=$emu_mode webapp=$webapp web=$web_browser skip_llm=$skip_llm needs_start=$needs_start profile=android-studio"
     exit 0
 fi
 
-if [ "$needs_start" = "1" ]; then
-    start_args=("$preset" --ctx "$ctx" --effort "$effort" --dsh)
+_dsh_android_need_emu_boot=0
+if [ "$emu_mode" != "none" ] \
+    && { ! command -v adb >/dev/null 2>&1 || ! adb devices 2>/dev/null | grep -qE $'\tdevice$'; }; then
+    _dsh_android_need_emu_boot=1
+fi
+
+if [ "$needs_start" = "1" ] \
+    || [ "$_dsh_android_need_emu_boot" = "1" ] \
+    || { { [ "$webapp" = "1" ] || [ "$web_browser" = "1" ]; } && ! ss -ltn 2>/dev/null | grep -q ':3080 '; }; then
+    dsh_progress_start "DeepSeek Harness · Android Studio" "Preparando entorno Android ($preset, $((ctx / 1024))K)..." 8
+fi
+
+_dsh_android_start_llm() {
+    local start_args=("$preset" --ctx "$ctx" --effort "$effort" --dsh)
     if [ "$effective_vision" = "yes" ]; then
         start_args+=(--vision)
     else
         start_args+=(--no-vision)
     fi
     if [ "$be" = "strata" ]; then
-        strata_vis="off"
+        local strata_vis="off"
         [ "$effective_vision" = "yes" ] && strata_vis="cpu"
         start_args+=(--ram-reserve "$strata_ram_keep" --mtp off)
         ASISTENTEIACODE_STRATA_VISION_MODE="$strata_vis" \
         ASISTENTEIACODE_STRATA_VRAM_RESERVE="$strata_vram_res" \
         ASISTENTEIACODE_STRATA_PREFILL_CHUNK="$strata_chunk" \
         ASISTENTEIACODE_DSH_VISION="$( [ "$effective_vision" = "yes" ] && echo 1 || echo 0 )" \
-            "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}" || exit 1
+            "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}"
     elif [ "$be" = "bmoe" ]; then
         start_args+=(--engine bmoe --cache "$cache" --mtp off)
-        bmoe_vis="off"
-        bmoe_floor="5120"
-        bmoe_ceil="6656"
-        bmoe_headroom="640"
+        local bmoe_vis="off" bmoe_floor="5120" bmoe_ceil="6656" bmoe_headroom="640"
         if [ "$effective_vision" = "yes" ] || [ "$emu_mode" = "gui" ]; then
             [ "$effective_vision" = "yes" ] && bmoe_vis="auto"
             bmoe_floor="4608"
@@ -187,52 +204,51 @@ if [ "$needs_start" = "1" ]; then
         ASISTENTEIACODE_BMOE_CACHE_CEIL_MB="${ASISTENTEIACODE_BMOE_CACHE_CEIL_MB:-$bmoe_ceil}" \
         ASISTENTEIACODE_BMOE_DEVICE_HEADROOM_MB="${ASISTENTEIACODE_BMOE_DEVICE_HEADROOM_MB:-$bmoe_headroom}" \
         ASISTENTEIACODE_BMOE_IMAGE_MAX_TOKENS="${ASISTENTEIACODE_BMOE_IMAGE_MAX_TOKENS:-512}" \
-            "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}" || exit 1
+            "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}"
     else
         ASISTENTEIACODE_DSH_VISION="$( [ "$effective_vision" = "yes" ] && echo 1 || echo 0 )" \
-            "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}" || exit 1
+            "$SCRIPT_DIR/asistenteiacode" start "${start_args[@]}"
+    fi
+}
+
+mkdir -p "$HOME/.local/share/dsh"
+if [ "$needs_start" = "1" ]; then
+    android_launcher_log="$HOME/.local/share/dsh/android-launcher.log"
+    if ! dsh_progress_run_logged 15 74 "Cargando modelo ($preset, $((ctx / 1024))K)..." "$android_launcher_log" -- _dsh_android_start_llm; then
+        dsh_progress_fail "DeepSeek Harness Android: error" "Error cargando el modelo local ($preset)." "$android_launcher_log"
+        exit 1
     fi
 else
-    if [ "$effective_vision" = "yes" ]; then
-        "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet --vision || exit 1
-    else
-        "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet --no-vision || exit 1
+    dsh_progress_step 74 "Sincronizando perfil android-studio..."
+    sync_flag="--no-vision"
+    [ "$effective_vision" = "yes" ] && sync_flag="--vision"
+    if ! "$SCRIPT_DIR/asistenteiacode" dsh sync --quiet "$sync_flag"; then
+        dsh_progress_fail "DeepSeek Harness Android: error" "No se pudo sincronizar el perfil android-studio."
+        exit 1
     fi
 fi
 
-if [ "$emu_mode" != "none" ]; then
-    if ! command -v adb >/dev/null 2>&1 || ! adb devices 2>/dev/null | grep -qE $'\tdevice$'; then
-        if [ "$emu_mode" = "headless" ]; then
-            android emulator start --headless "$avd" || exit 1
-        else
-            QT_QPA_PLATFORM=xcb android emulator start "$avd" || exit 1
+if [ "$_dsh_android_need_emu_boot" = "1" ]; then
+    emu_log="$HOME/.local/share/dsh/android-emulator.log"
+    if [ "$emu_mode" = "headless" ]; then
+        if ! dsh_progress_run_logged 76 84 "Iniciando emulador headless ($avd)..." "$emu_log" -- android emulator start --headless "$avd"; then
+            dsh_progress_fail "DeepSeek Harness Android: error" "Error arrancando el emulador Android ($avd)." "$emu_log"
+            exit 1
+        fi
+    else
+        if ! QT_QPA_PLATFORM=xcb dsh_progress_run_logged 76 84 "Iniciando emulador Android ($avd)..." "$emu_log" -- android emulator start "$avd"; then
+            dsh_progress_fail "DeepSeek Harness Android: error" "Error arrancando el emulador Android ($avd)." "$emu_log"
+            exit 1
         fi
     fi
 fi
 
 dsh_bin="${ASISTENTEIACODE_DSH_BIN:-dsh}"
 if [ "$webapp" = "1" ] || [ "$web_browser" = "1" ]; then
-    mkdir -p "$HOME/.local/share/dsh"
     dsh_log="$HOME/.local/share/dsh/android-studio.log"
-    if ! ss -ltn 2>/dev/null | grep -q ':3080 ' \
-        && ! pgrep -f "dsh.*--profile android-studio" >/dev/null 2>&1; then
-        : > "$dsh_log"
-        setsid "$dsh_bin" --profile android-studio --no-open "${dsh_args[@]}" >> "$dsh_log" 2>&1 </dev/null &
-    fi
-    dsh_url=""
-    i=0
-    while [ "$i" -lt 30 ]; do
-        dsh_url="$(grep -oE 'http://127\.0\.0\.1:3080/\?token=[^[:space:]]+' "$dsh_log" 2>/dev/null | tail -n 1 || true)"
-        [ -n "$dsh_url" ] && curl -sfL --max-time 1 "$dsh_url" >/dev/null 2>&1 && break
-        sleep 0.5
-        i=$((i + 1))
-    done
-    [ -n "$dsh_url" ] || dsh_url="http://127.0.0.1:3080"
-    if [ "$webapp" = "1" ] && command -v omarchy-launch-webapp >/dev/null 2>&1; then
-        exec omarchy-launch-webapp "$dsh_url"
-    else
-        exec xdg-open "$dsh_url"
-    fi
+    dsh_progress_launch_and_wait 84 98 "android-studio" "$dsh_bin" "$dsh_log" "Iniciando interfaz Android Studio (:3080)..." -- "${dsh_args[@]}" || exit 1
+    dsh_progress_open_url "$webapp" "$DSH_READY_URL"
 fi
 
+dsh_progress_done
 exec "$dsh_bin" --profile android-studio "${dsh_args[@]}"

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Lanzador visual GTK4 / Libadwaita del Gestor de Modelos IA (desarrollo-local).
+
+set -euo pipefail
+
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+export ASISTENTEIACODE_PROJECT_DIR="${ASISTENTEIACODE_PROJECT_DIR:-$ROOT_DIR}"
+export PYTHONPATH="$ROOT_DIR/lib${PYTHONPATH:+:$PYTHONPATH}"
+
+exec /usr/bin/python3 "$ROOT_DIR/lib/model_manager_ui.py" "$@"
