@@ -10,6 +10,11 @@ En una frase: *un "Ollama + lanzador de agentes" afinado para una GPU de 8 GiB*,
 motor y el modelo adecuados, sincroniza la configuración de las herramientas y te deja el
 asistente listo sin tocar archivos a mano.
 
+![Arquitectura de asistenteiacode](docs/arquitectura.svg)
+
+> Diagrama de la arquitectura: tus herramientas hablan con el orquestador por `:5050/v1`, que elige
+> el motor local adecuado (o FreeLLMAPI en la nube, opcional).
+
 ---
 
 ## ¿Qué problema resuelve?
@@ -50,6 +55,7 @@ cada cliente. `asistenteiacode` centraliza todo eso:
 | `scripts/setup_memory_hardening.sh` | Ajustes opcionales de memoria del sistema. |
 | `skills/` | Skills reutilizables para flujos Android (CLI, E2E, Material 3). |
 | `tests/` | Suite de pytest para CLI, servidor, gestor de modelos y MCP. |
+| `docs/arquitectura.svg` | Diagrama de arquitectura que se muestra al inicio de este README. |
 | `.env` + `config/coding.env.example` | Configuración local (el `.env` **no** se versiona; contiene rutas y credenciales). |
 
 ---
